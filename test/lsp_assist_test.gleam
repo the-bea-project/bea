@@ -273,3 +273,116 @@ pub def go() {
   assert at("auth.Session.encoder") == #(Ok("auth"), "session_encoder")
   assert at("list.map") == #(Ok("list"), "map")
 }
+
+// --- Attributes, the functions of a type, keywords ------------------------------------
+
+fn cursor(text: String) -> #(String, Int) {
+  let assert Ok(#(before, after)) = string.split_once(text, "@@")
+  #(before <> after, string.byte_size(before))
+}
+
+pub fn attribute_name_context_test() {
+  let #(text, offset) = cursor("@der@@\npub type User { name: String }\n")
+  assert assist.attribute_context(text, offset) == Some(assist.AttributeName(1))
+  let #(text, offset) = cursor("  @ex@@\n")
+  assert assist.attribute_context(text, offset) == Some(assist.AttributeName(3))
+  assert assist.attribute_context("@", 1) == Some(assist.AttributeName(1))
+}
+
+pub fn deriver_context_test() {
+  let #(text, offset) = cursor("@derive(@@\npub type User { name: String }\n")
+  assert assist.attribute_context(text, offset) == Some(assist.Deriver([]))
+  let #(text, offset) =
+    cursor("@derive(decoder, en@@)\npub type U { a: Int }\n")
+  assert assist.attribute_context(text, offset)
+    == Some(assist.Deriver(["decoder"]))
+  // After the attribute, nothing of it is being written.
+  let #(text, offset) = cursor("@derive(decoder) @@\n")
+  assert assist.attribute_context(text, offset) == None
+}
+
+pub fn target_context_test() {
+  let #(text, offset) = cursor("@external(er@@\npub def now() -> Int\n")
+  assert assist.attribute_context(text, offset) == Some(assist.Target)
+  let #(text, offset) = cursor("@target(@@)\n")
+  assert assist.attribute_context(text, offset) == Some(assist.Target)
+  // The module and the function of an `@external` are strings.
+  let #(text, offset) = cursor("@external(erlang, @@\n")
+  assert assist.attribute_context(text, offset) == None
+  let #(text, offset) = cursor("x = 1 @@\n")
+  assert assist.attribute_context(text, offset) == None
+}
+
+pub fn type_context_test() {
+  let source =
+    "import app/users.{type User}\nimport app/auth as a\n\npub type HTTPRequest { path: String }\n\npub def main() {\n  "
+  let context = fn(code: String) {
+    let #(text, offset) = cursor(source <> code <> "\n}\n")
+    assist.type_context(assist.imports(text), text, offset)
+    |> option.map(fn(c) { #(c.qualifier, c.prefix, offset - c.start) })
+  }
+  // A type imported by name: its module's functions.
+  assert context("User.@@") == Some(#(Ok("users"), "user_", 0))
+  assert context("User.dec@@") == Some(#(Ok("users"), "user_", 3))
+  // Through a module, whatever it is called here.
+  assert context("a.Credentials.@@") == Some(#(Ok("a"), "credentials_", 0))
+  // A type of the module itself.
+  assert context("HTTPRequest.@@") == Some(#(Error(Nil), "http_request_", 0))
+  // Modules and values aren't types.
+  assert context("users.@@") == None
+  assert context("user.na@@") == None
+}
+
+pub fn type_functions_test() {
+  let module =
+    compiler.parse(
+      "import my_json/decoder\n\n@derive(decoder)\npub type User { name: String }\n\n/// A guest.\npub def user_guest() -> User {\n  User(\"guest\")\n}\n\ndef user_secret() { 1 }\n\npub def users() { [] }\n\npub const user_limit: Int = 3\n",
+    )
+    |> result.unwrap(ast_module())
+  let names = fn(entries) {
+    assist.type_functions(entries, "user_")
+    |> list.map(fn(f) { f.0 })
+    |> list.sort(string.compare)
+  }
+  // What other modules see, derived functions included.
+  assert names(index.from_bea("app/users", module))
+    == ["decoder", "guest", "limit"]
+  // In the module itself, private functions too.
+  assert names(assist.own_entries(module, "app/users"))
+    == ["decoder", "guest", "limit", "secret"]
+}
+
+fn ast_module() {
+  let assert Ok(module) = compiler.parse("")
+  module
+}
+
+pub fn keywords_test() {
+  let #(text, offset) = cursor("pub def main() {\n  ret@@\n}\n")
+  assert assist.keywords(text, offset, "ret") == ["return"]
+  let #(text, offset) = cursor("pub def main() {\n  c@@\n}\n")
+  assert assist.keywords(text, offset, "c") == ["case", "cond"]
+  // Nothing typed yet: names are more likely.
+  assert assist.keywords(text, offset, "") == []
+  // A keyword written in full needs no completion.
+  let #(text, offset) = cursor("pub def main() {\n  case@@\n}\n")
+  assert assist.keywords(text, offset, "case") == []
+}
+
+pub fn definition_start_test() {
+  let #(text, offset) =
+    cursor("import gleam/io\n\npu@@\n\npub def main() { 1 }\n")
+  assert assist.definition_start(text, offset) == Some(#(17, ["pub"]))
+  let #(text, offset) = cursor("pub @@\n")
+  assert assist.definition_start(text, offset) == None
+  let #(text, offset) = cursor("pub t@@\n")
+  assert assist.definition_start(text, offset) == Some(#(4, ["type"]))
+  let #(text, offset) = cursor("pub opaque t@@\n")
+  assert assist.definition_start(text, offset) == Some(#(11, ["type"]))
+  // Inside a function, a name is a statement.
+  let #(text, offset) = cursor("pub def main() {\n  de@@\n}\n")
+  assert assist.definition_start(text, offset) == None
+  // Not after anything else on the line.
+  let #(text, offset) = cursor("const x = de@@\n")
+  assert assist.definition_start(text, offset) == None
+}

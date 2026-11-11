@@ -21,6 +21,9 @@ init() ->
     nil.
 
 app_version(AppAtom) ->
+    %% The application isn't loaded when the VM was started with `-eval`
+    %% (scripts/bea): without this, `bea --version` said 0.0.0.
+    _ = application:load(AppAtom),
     case application:get_key(AppAtom, vsn) of
         {ok, VersionStr} -> list_to_binary(VersionStr);
         undefined -> <<"0.0.0">>

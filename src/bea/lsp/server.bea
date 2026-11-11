@@ -28,8 +28,10 @@
 //// One `gleam lsp` child is started per Bea project (or per folder of loose
 //// `.bea` files).
 
+import bea/ast
 import bea/codegen
 import bea/compiler
+import bea/deriving
 import bea/diagnostic.{type Diagnostic}
 import bea/formatter
 import bea/imports
@@ -37,13 +39,14 @@ import bea/lsp/assist
 import bea/lsp/index
 import bea/lsp/json.{type Json}
 import bea/lsp/position
+import bea/lsp/rename
 import bea/lsp/repair
 import bea/lsp/symbols
 import bea/lsp/transport.{type Port}
 import bea/parser
 import bea/project.{type Project}
 import bea/sourcemap.{type SourceMap}
-import bea/span.{Span}
+import bea/span.{type Span, Span}
 import bea/system
 import gleam/bit_array
 import gleam/dict.{type Dict}
@@ -1244,7 +1247,14 @@ def positional(state: State, id: Json, method: String, params: Json) -> State {
             _ -> child
           }
           state = put_child(state, child)
-          case foreign(state, child, id, method, params, document) {
+          case foreign(state, child, id, method, params, document) or bea_side(
+            state,
+            child,
+            id,
+            method,
+            params,
+            document,
+          ) {
             True -> state
             False -> case string.ends_with(path, ".bea") {
               True -> positional_bea(state, child, id, method, params, document)
@@ -1543,9 +1553,38 @@ def positional_bea(
         repair.word_end(document.text, offset),
         "",
       )
-    // Keep the whole name under the cursor, repair after it.
-    _, Some(_), True ->
-      forward_at(state, child, id, method, params, document, offset)
+    // Keep the whole name under the cursor, repair after it. Gleam is asked
+    // about the name it knows: the first clause's for a later clause, and
+    // `user_guest` for a new name typed on `User.guest`.
+    _, Some(_), True -> {
+      target = rename.target(parser.parse_module(document.text).module, offset)
+      params = case method, json.string_at(params, ["newName"]) {
+        "textDocument/rename", Some(new) ->
+          json.set(
+            params,
+            "newName",
+            json.String(
+              rename.new_name(
+                assist.imports(document.text),
+                document.text,
+                offset,
+                new,
+              ),
+            ),
+          )
+        _, _ -> params
+      }
+      state = forward_at(state, child, id, method, params, document, target)
+      // Answers are still about where the cursor is.
+      State(
+        state |
+        pending: case dict.get(state.pending, id_key(id)) {
+          Ok(p) ->
+            dict.insert(state.pending, id_key(id), Pending(p | cursor: offset))
+          Error(_) -> state.pending
+        },
+      )
+    }
     // The document doesn't compile right now, so positions can't be trusted.
     _, _, _ -> {
       respond(id, json.Null)
@@ -1892,18 +1931,33 @@ def translate_result(
       }
       None -> result
     }
-    "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" ->
+    "textDocument/definition" | "textDocument/typeDefinition" ->
       locations(result)
+    "textDocument/references" -> case locations(result) {
+      json.Array(found) ->
+        json.Array(
+          list.flat_map(found, fn(location) {
+            uri = json.string_at(location, ["uri"]) |> option.unwrap("")
+            case json.get(location, "range"), position.uri_to_path(uri) {
+              Some(range), Some(path) ->
+                every_clause(child, path, range)
+                |> list.map(json.set(location, "range", _))
+              _, _ -> [location]
+            }
+          })
+          |> list.unique,
+        )
+      other -> other
+    }
     "textDocument/documentHighlight" -> case result {
       json.Array(items) ->
         json.Array(
-          list.filter_map(items, fn(item) {
-            case json.get(item, "range") {
-              Some(range) -> case map_range(range) {
-                Some(r) -> Ok(json.set(item, "range", r))
-                None -> Error(Nil)
-              }
-              None -> Error(Nil)
+          list.flat_map(items, fn(item) {
+            case json.get(item, "range") |> option.then(map_range) {
+              Some(r) ->
+                every_clause(child, pending.path, r)
+                |> list.map(json.set(item, "range", _))
+              None -> []
             }
           })
           |> list.unique,
@@ -1915,13 +1969,16 @@ def translate_result(
       "start",
     ) {
       Some(range), _ -> case map_range(range) {
-        Some(r) -> json.set(result, "range", r)
+        Some(r) -> json.set(result, "range", under_cursor(state, pending, r))
         None -> json.Null
       }
-      None, Some(_) -> map_range(result) |> option.unwrap(json.Null)
+      None, Some(_) ->
+        map_range(result)
+        |> option.map(under_cursor(state, pending, _))
+        |> option.unwrap(json.Null)
       None, None -> result
     }
-    "textDocument/rename" -> rename_edit(child, result)
+    "textDocument/rename" -> rename_edits(child, result)
     "textDocument/completion" if bea ->
       completion(state, child, pending, result)
     _ -> result
@@ -1955,78 +2012,211 @@ def fields(j: Json) -> List((String, Json)) {
   }
 }
 
-def rename_edit(child: Child, edit: Json) -> Json {
-  map_edits = fn(uri: String, edits: List(Json)) -> (String, List(Json)) {
-    mapped =
-      edits
-      |> list.filter_map(fn(e) {
-        as_location = json.set(e, "uri", json.String(uri))
-        case map_location(child, as_location, "uri", "range") {
-          Some(l) ->
-            Ok(
-              (
-                json.string_at(l, ["uri"]) |> option.unwrap(uri),
-                json.set(
-                  e,
-                  "range",
-                  json.get(l, "range") |> option.unwrap(json.Null),
-                ),
-              ),
-            )
-          None -> Error(Nil)
-        }
-      })
-    new_uri = case mapped {
-      [(u, _) | _] -> u
-      [] -> uri
+/// The range of the name to rename: Gleam's, unless the request was aimed
+/// at another place than the cursor (the first clause of a function, for a
+/// later one), where it is the name the cursor is on.
+def under_cursor(state: State, pending: Pending, range: Json) -> Json {
+  case dict.get(state.docs, pending.path) {
+    Error(_) -> range
+    Ok(document) -> {
+      index = span.line_index(document.text)
+      found = position.range_to_span(index, range)
+      case found.start <= pending.cursor and pending.cursor <= found.end {
+        True -> range
+        False ->
+          position.span_to_range(
+            index,
+            Span(
+              repair.word_start(document.text, pending.cursor),
+              repair.word_end(document.text, pending.cursor),
+            ),
+          )
+      }
     }
-    (new_uri, list.map(mapped, fn(m) { m.1 }) |> list.unique)
   }
-  case json.get(edit, "changes"), json.get(edit, "documentChanges") {
+}
+
+/// A place Gleam found in a Bea module, as the places it is in Bea: none
+/// when it is in what `@derive` wrote (which maps onto the attribute), and
+/// the name of every clause for the name of a function.
+def every_clause(child: Child, path: String, range: Json) -> List(Json) {
+  case list.find(dict.values(child.modules), fn(m) { m.bea_path == path }) {
+    Error(_) -> [range]
+    Ok(m) -> {
+      found = position.range_to_span(m.map.bea, range)
+      case rename.in_attribute(m.map.bea_source, found.start) {
+        True -> []
+        False ->
+          [
+            range |
+            rename.other_clauses(
+              parser.parse_module(m.map.bea_source).module,
+              found,
+              "",
+            )
+            |> list.map(fn(e) { position.span_to_range(m.map.bea, e.span) })
+          ]
+      }
+    }
+  }
+}
+
+/// Gleam's rename, as a rename of the Bea code (see `bea/lsp/rename`).
+def rename_edits(child: Child, result: Json) -> Json {
+  as_changes = json.get(result, "changes") != None
+  // Gleam's edits by document.
+  documents: List((String, List(Json))) = case json.get(
+    result,
+    "changes",
+  ), json.get(result, "documentChanges") {
     Some(json.Object(changes)), _ ->
+      list.map(changes, fn(c) {
+        (
+          c.0,
+          case c.1 {
+            json.Array(edits) -> edits
+            _ -> []
+          },
+        )
+      })
+    _, Some(json.Array(changes)) ->
+      list.map(changes, fn(c) {
+        (
+          json.string_at(c, ["textDocument", "uri"]) |> option.unwrap(""),
+          case json.get(c, "edits") {
+            Some(json.Array(edits)) -> edits
+            _ -> []
+          },
+        )
+      })
+    _, _ -> []
+  }
+  generated = fn(uri: String) {
+    position.uri_to_path(uri)
+    |> option.then(fn(path) {
+      dict.get(child.modules, path) |> option.from_result
+    })
+  }
+  // Edits to the modules generated from Bea, in Bea.
+  translated = list.filter_map(documents, fn(document) {
+    case generated(document.0) {
+      None -> Error(Nil)
+      Some(m) -> {
+        parsed = parser.parse_module(m.map.bea_source).module
+        imports = assist.imports(m.map.bea_source)
+        spans = list.map(document.1, fn(e) {
+          (
+            position.range_to_span(
+              m.map.gleam,
+              json.get(e, "range") |> option.unwrap(json.Null),
+            ),
+            json.string_at(e, ["newText"]) |> option.unwrap(""),
+          )
+        })
+        Ok(
+          (
+            m,
+            list.flat_map(spans, fn(e) {
+              rename.to_bea(m.map, parsed, imports, e.0, e.1)
+            }),
+            list.find_map(spans, fn(e) {
+              rename.renamed_type(m.map, parsed, m.name, e.0, e.1)
+              |> option.to_result(Nil)
+            }),
+          ),
+        )
+      }
+    }
+  })
+  // What renaming a type changes besides, in every module of the project.
+  modules = dict.values(child.modules)
+  renamed = list.find_map(translated, fn(t) { t.2 })
+  functions = case renamed {
+    Error(_) -> []
+    Ok(renamed) -> case list.find(modules, fn(m) { m.name == renamed.home }) {
+      Ok(home) ->
+        rename.type_functions(
+          renamed,
+          parser.parse_module(home.map.bea_source).module,
+          list.map(modules, fn(m) { (m.name, m.map.bea_source) }),
+        )
+      Error(_) -> []
+    }
+  }
+  extra = fn(m: project.Module) {
+    case renamed {
+      Error(_) -> []
+      Ok(renamed) ->
+        rename.type_edits(renamed, functions, m.name, m.map.bea_source)
+    }
+  }
+  bea_documents = list.filter_map(modules, fn(m) {
+    own =
+      list.find(translated, fn(t) { t.0.gleam_path == m.gleam_path })
+      |> result.map(fn(t) { t.1 })
+      |> result.unwrap([])
+    case rename.merge(list.append(own, extra(m))) {
+      [] -> Error(Nil)
+      edits ->
+        Ok(
+          (
+            position.path_to_uri(m.bea_path),
+            list.map(edits, fn(e) {
+              json.object([
+                ("range", position.span_to_range(m.map.bea, e.span)),
+                ("newText", json.String(e.text)),
+              ])
+            }),
+          ),
+        )
+    }
+  })
+  // Hand written Gleam modules of the project are edited where they are
+  // written, not in the build directory.
+  others = list.filter_map(documents, fn(document) {
+    case generated(document.0) {
+      Some(_) -> Error(Nil)
+      None -> {
+        uri = case position.uri_to_path(document.0)
+        |> option.then(project.original_path(child.project, _)) {
+          Some(original) -> position.path_to_uri(original)
+          None -> document.0
+        }
+        Ok((uri, document.1))
+      }
+    }
+  })
+  all =
+    list.append(bea_documents, others)
+    |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+  case as_changes {
+    True ->
       json.object([
         (
           "changes",
-          json.Object(
-            list.map(changes, fn(c) {
-              edits = case c.1 {
-                json.Array(es) -> es
-                _ -> []
-              }
-              (uri, edits) = map_edits(c.0, edits)
-              (uri, json.Array(edits))
-            }),
-          ),
+          json.Object(list.map(all, fn(d) { (d.0, json.Array(d.1)) })),
         ),
       ])
-    _, Some(json.Array(changes)) ->
+    False ->
       json.object([
         (
           "documentChanges",
           json.Array(
-            list.map(changes, fn(c) {
-              uri =
-                json.string_at(c, ["textDocument", "uri"]) |> option.unwrap("")
-              edits = case json.get(c, "edits") {
-                Some(json.Array(es)) -> es
-                _ -> []
-              }
-              (uri, edits) = map_edits(uri, edits)
+            list.map(all, fn(d) {
               json.object([
                 (
                   "textDocument",
                   json.object([
-                    ("uri", json.String(uri)),
+                    ("uri", json.String(d.0)),
                     ("version", json.Null),
                   ]),
                 ),
-                ("edits", json.Array(edits)),
+                ("edits", json.Array(d.1)),
               ])
             }),
           ),
         ),
       ])
-    _, _ -> edit
   }
 }
 
@@ -2034,6 +2224,373 @@ def rename_edit(child: Child, edit: Json) -> Json {
 
 /// Look up a declaration in the project (Bea and Gleam modules) or its
 /// dependencies.
+/// What Bea answers by itself, because it is about something that only
+/// exists in Bea: attributes (`@derive(...)`), and the functions of a type
+/// (`User.` + `decoder`, `guest`...), which have other names in the Gleam.
+def bea_side(
+  state: State,
+  child: Child,
+  id: Json,
+  method: String,
+  params: Json,
+  document: Document,
+) -> Bool {
+  text = document.text
+  line_index = span.line_index(text)
+  offset = case json.get(params, "position") {
+    Some(p) -> position.to_offset(line_index, p)
+    None -> 0
+  }
+  in_bea = string.ends_with(document.path, ".bea")
+  items = fn(items: List(Json)) {
+    respond(
+      id,
+      json.object([
+        ("isIncomplete", json.Bool(False)),
+        ("items", json.Array(items)),
+      ]),
+    )
+    True
+  }
+  edit = fn(start: Int, new_text: String) {
+    json.object([
+      ("range", position.span_to_range(line_index, Span(start, offset))),
+      ("newText", json.String(new_text)),
+    ])
+  }
+  markdown = fn(value: String) {
+    json.object([
+      ("kind", json.String("markdown")),
+      ("value", json.String(value)),
+    ])
+  }
+  case method, in_bea and not repair.in_text(text, offset) {
+    "textDocument/completion", True -> case assist.attribute_context(
+      text,
+      offset,
+    ) {
+      Some(assist.AttributeName(start)) ->
+        items(
+          list.map(assist.attributes, fn(a) {
+            (name, snippet, about) = a
+            (new_text, format) = case state.snippets {
+              True -> (snippet, 2)
+              False -> (name, 1)
+            }
+            json.object([
+              ("label", json.String(name)),
+              ("kind", json.Int(kind_keyword)),
+              ("documentation", markdown(about)),
+              ("filterText", json.String(name)),
+              ("insertTextFormat", json.Int(format)),
+              ("textEdit", edit(start, new_text)),
+            ])
+          }),
+        )
+      Some(assist.Deriver(listed)) -> {
+        imports = assist.imports(text)
+        start = repair.word_start(text, offset)
+        this = current_module(child, document)
+        is_deriver = fn(entries: List(index.Entry)) {
+          list.all(["record", "field", "done"], fn(f) {
+            list.any(entries, fn(e) { e.name == f })
+          })
+        }
+        // Every module the project can import, with what it exports.
+        own = index.project_modules(
+          child.project,
+          dict.values(child.modules)
+          |> list.map(fn(m) { (m.name, parser.parse_module(m.source).module) }),
+        )
+        known = dict.merge(option.unwrap(child.deps_index, dict.new()), own)
+        derives = fn(module: String) {
+          dict.get(known, module)
+          |> result.map(is_deriver)
+          |> result.unwrap(False)
+        }
+        about = fn(name: String, module: String) {
+          markdown(
+            "Deriver `" <> module <> "`: `@derive(" <> name <> ")` on a record `User` defines `user_" <> name <> "()`, reached as `User." <> name <> "()`.",
+          )
+        }
+        imported =
+          dict.to_list(imports.modules)
+          |> list.filter(fn(m) {
+            not list.contains(listed, m.0) and derives(m.1)
+          })
+          |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+          |> list.map(fn(m) {
+            json.object([
+              ("label", json.String(m.0)),
+              ("kind", json.Int(kind_module)),
+              ("detail", json.String(m.1)),
+              ("documentation", about(m.0, m.1)),
+              ("sortText", json.String("1_" <> m.0)),
+              ("textEdit", edit(start, m.0)),
+            ])
+          })
+        // Derivers that aren't imported yet come with their import.
+        import_at = import_insertion_offset(text)
+        others =
+          dict.keys(known)
+          |> list.filter(fn(module) {
+            name = assist.last_segment(module)
+            module != this and derives(module) and not list.contains(
+              dict.values(imports.modules),
+              module,
+            ) and not dict.has_key(imports.modules, name)
+          })
+          |> list.sort(string.compare)
+          |> list.map(fn(module) {
+            name = assist.last_segment(module)
+            json.object([
+              ("label", json.String(name)),
+              ("kind", json.Int(kind_module)),
+              ("detail", json.String(module)),
+              (
+                "labelDetails",
+                json.object([("description", json.String(module))]),
+              ),
+              ("documentation", about(name, module)),
+              ("sortText", json.String("2_" <> module)),
+              ("textEdit", edit(start, name)),
+              (
+                "additionalTextEdits",
+                json.Array([
+                  json.object([
+                    (
+                      "range",
+                      position.span_to_range(
+                        line_index,
+                        Span(import_at, import_at),
+                      ),
+                    ),
+                    ("newText", json.String("import " <> module <> "\n")),
+                  ]),
+                ]),
+              ),
+            ])
+          })
+        items(list.append(imported, others))
+      }
+      Some(assist.Target) -> {
+        start = repair.word_start(text, offset)
+        items(
+          list.map(["erlang", "javascript"], fn(target) {
+            json.object([
+              ("label", json.String(target)),
+              ("kind", json.Int(kind_keyword)),
+              ("textEdit", edit(start, target)),
+            ])
+          }),
+        )
+      }
+      None -> {
+        imports = assist.imports(text)
+        this = current_module(child, document)
+        case assist.type_context(imports, text, offset) {
+          None -> case assist.definition_start(text, offset) {
+            Some((start, keywords)) ->
+              items(
+                list.map(keywords, fn(keyword) {
+                  json.object([
+                    ("label", json.String(keyword)),
+                    ("kind", json.Int(kind_keyword)),
+                    ("textEdit", edit(start, keyword)),
+                  ])
+                }),
+              )
+            None -> False
+          }
+          Some(context) -> {
+            entries = case context.qualifier {
+              Error(_) -> assist.own_entries(imports.module, this)
+              Ok(q) -> case assist.module_for(imports, q) {
+                None -> []
+                Some(module) -> case project_entries(child, module) {
+                  Some(entries) -> entries
+                  None ->
+                    child.deps_index
+                    |> option.then(fn(deps) {
+                      dict.get(deps, module) |> option.from_result
+                    })
+                    |> option.unwrap([])
+                }
+              }
+            }
+            next = repair.char_at(text, repair.word_end(text, offset))
+            case assist.type_functions(entries, context.prefix) {
+              // Not a type with functions (a constructor, say): Gleam's
+              // answer is as good as any.
+              [] -> False
+              functions ->
+                items(
+                  list.map(functions, fn(f) {
+                    (name, entry) = f
+                    call =
+                      state.snippets and state.call_parens and next != "(" and entry.kind == index.Function
+                    (new_text, format) = case call, entry.params {
+                      False, _ -> (name, 1)
+                      True, [] -> (name <> "()", 2)
+                      True, _ -> (name <> "($0)", 2)
+                    }
+                    signature = assist.bea_type(
+                      index.signature(
+                        entry,
+                        option.from_result(context.qualifier),
+                      ),
+                    )
+                    item = json.object([
+                      ("label", json.String(name)),
+                      (
+                        "kind",
+                        json.Int(
+                          case entry.kind {
+                            index.Constant -> kind_constant
+                            _ -> kind_function
+                          },
+                        ),
+                      ),
+                      ("detail", json.String(signature)),
+                      (
+                        "documentation",
+                        markdown(
+                          "```bea\n" <> signature <> "\n```\n" <> entry.doc,
+                        ),
+                      ),
+                      ("filterText", json.String(name)),
+                      ("insertTextFormat", json.Int(format)),
+                      ("textEdit", edit(context.start, new_text)),
+                    ])
+                    case call, entry.params {
+                      True, [_ | _] ->
+                        json.set(
+                          item,
+                          "command",
+                          json.object([
+                            ("title", json.String("Signature help")),
+                            (
+                              "command",
+                              json.String(
+                                "editor.action.triggerParameterHints",
+                              ),
+                            ),
+                          ]),
+                        )
+                      _, _ -> item
+                    }
+                  }),
+                )
+            }
+          }
+        }
+      }
+    }
+    "textDocument/hover", True | "textDocument/definition", True -> case deriver_at(
+      parser.parse_module(text).module,
+      offset,
+    ) {
+      None -> False
+      Some((type_name, deriver, at)) -> {
+        imports = assist.imports(text)
+        module = dict.get(imports.modules, deriver) |> option.from_result
+        function = deriving.function_name(type_name, deriver)
+        case method, module {
+          "textDocument/hover", _ -> {
+            respond(
+              id,
+              json.object([
+                (
+                  "contents",
+                  markdown(
+                    "```bea\n@derive(" <> deriver <> ")\n```\nDefines `" <> function <> "` from the fields of `" <> type_name <> "`, reached as `" <> type_name <> "." <> deriver <> "`." <> case module {
+                      Some(m) -> "\n\nDeriver: `" <> m <> "`"
+                      None ->
+                        "\n\n`" <> deriver <> "` is not an imported module."
+                    },
+                  ),
+                ),
+                ("range", position.span_to_range(line_index, at)),
+              ]),
+            )
+            True
+          }
+          _, Some(m) -> case module_file(child, m) {
+            Some(path) -> {
+              top = json.object([
+                ("line", json.Int(0)),
+                ("character", json.Int(0)),
+              ])
+              respond(
+                id,
+                json.object([
+                  ("uri", json.String(position.path_to_uri(path))),
+                  ("range", json.object([("start", top), ("end", top)])),
+                ]),
+              )
+              True
+            }
+            None -> False
+          }
+          _, None -> False
+        }
+      }
+    }
+    _, _ -> False
+  }
+}
+
+/// The deriver named at `offset` in a `@derive(...)`: the type it is on,
+/// the deriver, and where it is written.
+def deriver_at(
+  module: ast.Module,
+  offset: Int,
+) -> Option((String, String, Span)) {
+  list.find_map(module.items, fn(item) {
+    case item {
+      ast.CustomType(name:, attributes: | _) ->
+        list.find_map(attributes, fn(a) {
+          case a.name {
+            "derive" ->
+              list.find_map(a.args, fn(arg) {
+                case arg {
+                  ast.AttrName(deriver, at) if at.start <= offset and offset <= at.end ->
+                    Ok((name, deriver, at))
+                  _ -> Error(Nil)
+                }
+              })
+            _ -> Error(Nil)
+          }
+        })
+      _ -> Error(Nil)
+    }
+  })
+  |> option.from_result
+}
+
+/// The source file of a module: a Bea or Gleam module of the project, or a
+/// module of a dependency.
+def module_file(child: Child, module: String) -> Option(String) {
+  generated = child.project.build_dir <> "/src/" <> module <> ".gleam"
+  own = child.project.src_dir <> "/" <> module <> ".gleam"
+  case dict.get(child.modules, generated) {
+    Ok(m) -> Some(m.bea_path)
+    Error(_) -> case system.file_exists(own) {
+      True -> Some(own)
+      False -> {
+        packages = child.project.build_dir <> "/build/packages"
+        simplifile.read_directory(packages)
+        |> result.unwrap([])
+        |> list.map(fn(package) {
+          packages <> "/" <> package <> "/src/" <> module <> ".gleam"
+        })
+        |> list.find(system.file_exists)
+        |> option.from_result
+      }
+    }
+  }
+}
+
 def lookup(child: Child) -> fn(String, String) -> Option(index.Entry) {
   fn(module, name) {
     case project_entries(child, module) {
@@ -2275,6 +2832,10 @@ def signature_from_hover(
 // --- Completion ---------------------------------------------------------------------
 
 const kind_function = 3
+
+const kind_module = 9
+
+const kind_keyword = 14
 
 const kind_constructor = 4
 
@@ -2541,9 +3102,28 @@ def completion(
     ])
     |> callable(new_text)
   })
+  // Bea's keywords: definitions at the top level, statements in functions.
+  keywords = case word == qualified and not in_import and not in_pattern {
+    False -> []
+    True ->
+      list.map(assist.keywords(text, cursor, prefix), fn(keyword) {
+        json.object([
+          ("label", json.String(keyword)),
+          ("kind", json.Int(kind_keyword)),
+          ("sortText", json.String("5_" <> keyword)),
+          (
+            "textEdit",
+            json.object([
+              ("range", range_for(keyword)),
+              ("newText", json.String(keyword)),
+            ]),
+          ),
+        ])
+      })
+  }
   json.object([
     ("isIncomplete", json.Bool(truncated)),
-    ("items", json.Array(list.append(items, extra))),
+    ("items", json.Array(list.flatten([items, keywords, extra]))),
   ])
 }
 

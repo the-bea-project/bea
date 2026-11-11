@@ -36,6 +36,75 @@ def position_of(text, needle, offset_in_needle=0, occurrence=0):
     return {"line": line, "character": col}
 
 
+DESCRIBE = """//// A deriver: derived functions describe the record.
+
+pub def record(name: String, fields: fn() -> String) -> String {
+  name <> "(" <> fields() <> ")"
+}
+
+pub def field(
+  label: String,
+  of: String,
+  _get: fn(r) -> a,
+  _next: fn(a) -> String,
+) -> String {
+  label <> ": " <> of
+}
+
+pub def done(_record: r) -> String {
+  ""
+}
+
+pub def string() -> String {
+  "String"
+}
+
+pub def int() -> String {
+  "Int"
+}
+"""
+
+ACCOUNTS = """import app/describe
+
+/// An account.
+@derive(describe)
+pub type Account { name: String, age: Int }
+
+/// A guest account.
+pub def account_guest() -> Account {
+  Account(name: "guest", age: 0)
+}
+
+pub def older(0, account) { account }
+pub def older(_, Account(name:, age:)) { Account(name:, age: age + 1) }
+"""
+
+BANK = """import app/accounts.{type Account, Account}
+
+pub def open() -> Account {
+  guest = Account.guest()
+  accounts.older(1, guest)
+}
+
+pub def label(account: Account) -> String {
+  Account(name:, age:) = account
+  name <> " " <> int.to_string(age)
+}
+"""
+
+
+def apply_edits(text, edits):
+    """`text` after LSP text edits (positions are in UTF-16 = characters here)."""
+    lines = text.split("\n")
+
+    def offset(p):
+        return sum(len(l) + 1 for l in lines[: p["line"]]) + p["character"]
+
+    for e in sorted(edits, key=lambda e: offset(e["range"]["start"]), reverse=True):
+        text = text[: offset(e["range"]["start"])] + e["newText"] + text[offset(e["range"]["end"]) :]
+    return text
+
+
 def make_project(root):
     subprocess.run(["bea", "new", "app"], cwd=root, check=True, capture_output=True)
     project = os.path.join(root, "app")
@@ -89,6 +158,14 @@ pub def label_new(text: String) -> Label {
 }
 """
         )
+    # A toy deriver, a record that derives with it, and a function with
+    # several clauses: what only exists in Bea.
+    with open(os.path.join(project, "src", "app", "describe.bea"), "w") as f:
+        f.write(DESCRIBE)
+    with open(os.path.join(project, "src", "app", "accounts.bea"), "w") as f:
+        f.write(ACCOUNTS)
+    with open(os.path.join(project, "src", "app", "bank.bea"), "w") as f:
+        f.write(BANK)
     # FFI
     with open(os.path.join(project, "src", "app", "native.bea"), "w") as f:
         f.write(
@@ -557,6 +634,177 @@ pub def main() {
         )
         version += 1
     edit(text, version)
+
+    # --- What only exists in Bea: records, @derive, Type.function, clauses ---------
+    accounts_path = os.path.join(project, "src", "app", "accounts.bea")
+    bank_path = os.path.join(project, "src", "app", "bank.bea")
+    sources = {uri(accounts_path): ACCOUNTS, uri(bank_path): BANK}
+    for u, t in sources.items():
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "bea", "version": 1, "text": t}})
+    bank = uri(bank_path)
+    accounts = uri(accounts_path)
+    # Up to date before asking about positions.
+    client.request("textDocument/hover", {"textDocument": {"uri": bank}, "position": position_of(BANK, "open()", 1)})
+    bank_version = [1]
+
+    def edit_bank(new_text):
+        bank_version[0] += 1
+        client.notify(
+            "textDocument/didChange",
+            {"textDocument": {"uri": bank, "version": bank_version[0]}, "contentChanges": [{"text": new_text}]},
+        )
+
+    def complete_bank(new_text, needle, offset_in_needle):
+        edit_bank(new_text)
+        res = client.request(
+            "textDocument/completion",
+            {"textDocument": {"uri": bank}, "position": position_of(new_text, needle, offset_in_needle)},
+        )
+        return res["items"] if isinstance(res, dict) else (res or [])
+
+    # The functions of a type: derived and written by hand, by the name they
+    # have through the type.
+    typed = BANK.replace("guest = Account.guest()", "guest = Account.")
+    items = complete_bank(typed, "guest = Account.", len("guest = Account."))
+    labels = sorted(i["label"] for i in items)
+    check("completion after `Type.` offers the type's functions", labels == ["describe", "guest"], json.dumps(labels))
+    guest = [i for i in items if i["label"] == "guest"]
+    if guest:
+        e = guest[0]["textEdit"]
+        check(
+            "completion after `Type.` writes the name after the dot, as a call",
+            e["newText"] == "guest()" and e["range"]["start"] == position_of(typed, "guest = Account.", len("guest = Account.")),
+            json.dumps(guest[0]),
+        )
+        check("completion after `Type.` has the doc comment", "A guest account" in json.dumps(guest[0]), json.dumps(guest[0]))
+    typed = BANK.replace("guest = Account.guest()", "guest = accounts.Account.gu")
+    items = complete_bank(typed, "accounts.Account.gu", len("accounts.Account.gu"))
+    check("completion after `module.Type.`", sorted(i["label"] for i in items) == ["describe", "guest"], json.dumps(items)[:300])
+
+    # Attributes, and derivers (with their import when it is missing).
+    typed = BANK.replace("pub def open", "@\npub type Vault { owner: String }\n\npub def open")
+    items = complete_bank(typed, "@\npub type Vault", 1)
+    labels = [i["label"] for i in items]
+    check("completion after `@` offers the attributes", labels[:2] == ["derive", "external"] and "target" in labels, json.dumps(labels))
+    typed = typed.replace("@\npub type Vault", "@derive(\npub type Vault")
+    items = complete_bank(typed, "@derive(", len("@derive("))
+    labels = [i["label"] for i in items]
+    check("completion in `@derive(` offers derivers only", labels == ["describe"], json.dumps(labels))
+    if items:
+        extra = json.dumps(items[0].get("additionalTextEdits"))
+        check("completion in `@derive(` adds the deriver's import", "import app/describe" in extra, extra)
+    typed = typed.replace("@derive(\npub type Vault", "@external(\npub type Vault")
+    items = complete_bank(typed, "@external(", len("@external("))
+    check("completion in `@external(` offers the targets", [i["label"] for i in items] == ["erlang", "javascript"], json.dumps(items)[:300])
+
+    # Keywords: statements in a function, definitions at the top level.
+    typed = BANK.replace("  accounts.older(1, guest)\n", "  ret\n  accounts.older(1, guest)\n")
+    items = complete_bank(typed, "  ret\n", len("  ret"))
+    labels = [i["label"] for i in items]
+    check("completion offers keywords in a function", "return" in labels and "guest" in labels and "def" not in labels, json.dumps(labels[:20]))
+    typed = BANK.replace("pub def label", "pu\n\npub def label")
+    items = complete_bank(typed, "pu\n", 2)
+    check("completion offers keywords at the top level", [i["label"] for i in items] == ["pub"], json.dumps(items)[:300])
+    edit_bank(BANK)
+
+    def rename(u, needle, offset_in_needle, new_name, occurrence=0):
+        """The sources after renaming what is at `needle`: {uri: text}."""
+        at = position_of(sources[u], needle, offset_in_needle, occurrence)
+        prepared = client.request("textDocument/prepareRename", {"textDocument": {"uri": u}, "position": at})
+        result = client.request(
+            "textDocument/rename", {"textDocument": {"uri": u}, "position": at, "newName": new_name}
+        )
+        changes = (result or {}).get("changes") or {
+            c["textDocument"]["uri"]: c["edits"] for c in (result or {}).get("documentChanges", [])
+        }
+        after = dict(sources)
+        for changed, edits in changes.items():
+            after[changed] = apply_edits(sources.get(changed, ""), edits)
+        return prepared, after
+
+    # A function with several clauses, renamed from its second clause.
+    prepared, after = rename(accounts, "pub def older(_", len("pub def ol"), "senior")
+    second = position_of(ACCOUNTS, "pub def older(_", len("pub def "))
+    check("prepareRename on a later clause is the name under the cursor", prepared and (prepared.get("range") or prepared).get("start") == second, json.dumps(prepared))
+    check(
+        "rename renames every clause of a function",
+        "pub def senior(0, account)" in after[accounts] and "pub def senior(_, Account" in after[accounts] and "older" not in after[accounts],
+        after[accounts],
+    )
+    check("rename of a function reaches other modules", "accounts.senior(1, guest)" in after[bank], after[bank])
+
+    # References and highlights name every clause too.
+    refs = client.request(
+        "textDocument/references",
+        {"textDocument": {"uri": bank}, "position": position_of(BANK, "accounts.older", len("accounts.ol")), "context": {"includeDeclaration": True}},
+    )
+    lines = sorted((r["uri"] == accounts, r["range"]["start"]["line"]) for r in refs or [])
+    check("references list every clause of a function", lines == [(False, 4), (True, 11), (True, 12)], json.dumps(refs))
+
+    # Label shorthand: `Account(name:, age:)` is `name: name` in Gleam.
+    _, after = rename(bank, "name <> ", 1, "who")
+    check(
+        "renaming a variable keeps the label of a shorthand",
+        "Account(name: who, age:) = account" in after[bank] and 'who <> " "' in after[bank],
+        after[bank],
+    )
+
+    # A record's field, from its declaration. Nothing `@derive` wrote is edited.
+    _, after = rename(accounts, "age: Int", 1, "years")
+    check(
+        "renaming a field edits its declaration, not the attribute",
+        "@derive(describe)\npub type Account { name: String, years: Int }" in after[accounts],
+        after[accounts],
+    )
+    check(
+        "renaming a field keeps the variables of label shorthands",
+        "Account(name:, years: age)) { Account(name:, years: age + 1) }" in after[accounts]
+        and "Account(name:, years: age) = account" in after[bank]
+        and 'Account(name: "guest", years: 0)' in after[accounts],
+        after[accounts] + after[bank],
+    )
+
+    # A function reached through its type: `Account.guest` is `account_guest`.
+    prepared, after = rename(bank, "Account.guest()", len("Account.gu"), "anonymous")
+    check(
+        "renaming through a type renames the function",
+        "pub def account_anonymous() -> Account" in after[accounts] and "guest = Account.anonymous()" in after[bank],
+        after[accounts] + after[bank],
+    )
+    _, after = rename(accounts, "account_guest", 3, "account_visitor")
+    check("renaming a type's function renames it where it is reached through the type", "guest = Account.visitor()" in after[bank], after[bank])
+
+    # A record: the type, its constructor, and its functions, everywhere.
+    _, after = rename(accounts, "pub type Account", len("pub type Acc"), "Customer")
+    check(
+        "renaming a record renames its type, constructor and functions",
+        "@derive(describe)\npub type Customer { name: String, age: Int }" in after[accounts]
+        and "pub def customer_guest() -> Customer {\n  Customer(name:" in after[accounts]
+        and "Account" not in after[accounts],
+        after[accounts],
+    )
+    check(
+        "renaming a record reaches other modules",
+        "import app/accounts.{type Customer, Customer}" in after[bank]
+        and "guest = Customer.guest()" in after[bank]
+        and "Customer(name:, age:) = account" in after[bank]
+        and "Account" not in after[bank],
+        after[bank],
+    )
+
+    # Hover and go to definition on a deriver.
+    at_deriver = position_of(ACCOUNTS, "@derive(describe)", len("@derive(des"))
+    hover = client.request("textDocument/hover", {"textDocument": {"uri": accounts}, "position": at_deriver})
+    h = json.dumps(hover)
+    check("hover on a deriver says what it defines", "account_describe" in h and "Account.describe" in h and "app/describe" in h, h)
+    definition = client.request("textDocument/definition", {"textDocument": {"uri": accounts}, "position": at_deriver})
+    check("definition of a deriver opens its module", "src/app/describe.bea" in json.dumps(definition), json.dumps(definition))
+
+    # A record's fields are its document symbols.
+    symbols = client.request("textDocument/documentSymbol", {"textDocument": {"uri": accounts}})
+    account = [x for x in symbols if x["name"] == "Account"]
+    fields = [(c["name"], c["detail"]) for c in account[0]["children"]] if account else []
+    check("document symbols of a record are its fields", fields == [("name", "String"), ("age", "Int")], json.dumps(symbols)[:400])
 
     # --- FFI ------------------------------------------------------------------------
     native_path = os.path.join(project, "src", "app", "native.bea")

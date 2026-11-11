@@ -1,0 +1,17 @@
+Ok("zero/small")
+Ok("one, early")
+Error("negative")
+Ok("many/large")
+Error("too big")
+20
+not zero
+Ok([1, 0, 20])
+Error(Nil)
+Error(Nil)
+Ok("hello, bea")
+Error("nobody")
+Ok("outer/bea")
+Error("nobody")
+Ok("outer/inner")
+Error("nobody")
+zero 7

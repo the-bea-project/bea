@@ -1,0 +1,14 @@
+{
+  // Open editors/vscode in VS Code and press F5: a second window starts with
+  // the extension loaded from this folder (the server logs to its output).
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Extension",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}"],
+      "preLaunchTask": "npm: build"
+    }
+  ]
+}

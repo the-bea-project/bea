@@ -1,6 +1,7 @@
 //// `textDocument/documentSymbol`, computed from the Bea syntax tree.
 
 import bea/ast
+import bea/formatter
 import bea/lsp/json.{type Json}
 import bea/lsp/position
 import bea/span.{type LineIndex, type Span}
@@ -14,6 +15,8 @@ const kind_enum_member = 22
 const kind_function = 12
 
 const kind_constant = 14
+
+const kind_field = 8
 
 const kind_type_parameter = 26
 
@@ -37,9 +40,23 @@ pub def document_symbols(module: ast.Module, index: LineIndex) -> Json {
             kind_class,
             span,
             name_span,
-            list.map(variants, fn(v) {
-              symbol(index, v.name, "", kind_enum_member, v.span, v.span, [])
-            }),
+            case variants {
+              // A record: its fields, rather than a constructor named
+              // like the type.
+              [v] if v.name == name -> fields(index, v)
+              _ ->
+                list.map(variants, fn(v) {
+                  symbol(
+                    index,
+                    v.name,
+                    "",
+                    kind_enum_member,
+                    v.span,
+                    v.span,
+                    fields(index, v),
+                  )
+                })
+            },
           ),
         )
       ast.TypeAlias(span:, name:, name_span: | _) ->
@@ -64,6 +81,27 @@ pub def document_symbols(module: ast.Module, index: LineIndex) -> Json {
     }
   })
   |> json.Array
+}
+
+/// The labelled fields of a constructor.
+def fields(index: LineIndex, v: ast.Variant) -> List(Json) {
+  list.filter_map(v.fields, fn(f) {
+    case f.label {
+      Some(label) ->
+        Ok(
+          symbol(
+            index,
+            label,
+            formatter.type_to_string(f.type_),
+            kind_field,
+            f.span,
+            f.span,
+            [],
+          ),
+        )
+      None -> Error(Nil)
+    }
+  })
 }
 
 def symbol(

@@ -1,0 +1,7 @@
+{
+  "name": "bea-vscode-test-harness",
+  "description": "An empty extension: the tests run from it against the installed .vsix",
+  "version": "0.0.0",
+  "publisher": "bea-lang",
+  "engines": { "vscode": "^1.82.0" }
+}

@@ -1,0 +1,507 @@
+//// Renaming in Bea terms.
+////
+//// `gleam lsp` renames names in the generated Gleam, and its edits are
+//// mapped back onto the Bea source. For most names that is one token for
+//// one token. It isn't where Bea writes something Gleam doesn't:
+////
+//// - a function with several clauses is one function in Gleam, and one
+////   `def` per clause in Bea: every clause carries the name;
+//// - `Point(x:, y:)` is `Point(x: x, y: y)` in Gleam: the label and the
+////   variable are one token in Bea, and a rename changes only one of them;
+//// - `User.guest()` is `user_guest()` in Gleam: the function's name is
+////   spread over the type and the name after the dot;
+//// - `@derive(decoder)` stands for a whole function in Gleam, whose
+////   tokens all map onto the attribute: nothing there is to be edited;
+//// - a record `type User { name: String }` is a type *and* a constructor
+////   in Gleam, renamed separately there, and one name in Bea.
+////
+//// This module turns Gleam's edits into the edits a Bea programmer would
+//// have made, and says where a request has to be aimed first.
+
+import bea/ast
+import bea/deriving
+import bea/lexer.{type Token}
+import bea/lsp/assist.{type Imports}
+import bea/lsp/repair
+import bea/sourcemap.{type SourceMap}
+import bea/span.{type Span, Span}
+import gleam/dict
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/string
+
+/// Replace `span` of a Bea source with `text`.
+pub type Edit {
+  Edit(span: Span, text: String)
+}
+
+// --- Where to ask ---------------------------------------------------------------------
+
+/// The offset to ask Gleam about for a name at `offset`: on the name of a
+/// later clause of a function, the same place in the first clause's name,
+/// which is the one that has a counterpart in the generated Gleam.
+pub def target(module: ast.Module, offset: Int) -> Int {
+  list.find_map(module.items, fn(item) {
+    case item {
+      ast.Function(clauses: [first, _ | _] as clauses | _) ->
+        list.find(clauses, fn(c) {
+          c.name_span.start <= offset and offset <= c.name_span.end
+        })
+        |> result.map(fn(c) {
+          first.name_span.start + {
+            offset - c.name_span.start
+          }
+        })
+      _ -> Error(Nil)
+    }
+  })
+  |> result.unwrap(offset)
+}
+
+/// The name to give Gleam when `new` was typed at `offset`: on the `guest`
+/// of `User.guest`, what is being renamed is `user_guest`, and `anonymous`
+/// means `user_anonymous`.
+pub def new_name(
+  imports: Imports,
+  text: String,
+  offset: Int,
+  new: String,
+) -> String {
+  case assist.type_context(imports, text, repair.word_end(text, offset)) {
+    Some(context) -> case string.starts_with(new, context.prefix) {
+      True -> new
+      False -> context.prefix <> new
+    }
+    None -> new
+  }
+}
+
+// --- Gleam's edits, in Bea ------------------------------------------------------------
+
+/// One of Gleam's edits to a generated module (`generated` becomes `new`)
+/// as edits to the Bea module it was generated from. No edit when the
+/// Gleam token has no counterpart of its own in the Bea source.
+pub def to_bea(
+  map: SourceMap,
+  module: ast.Module,
+  imports: Imports,
+  generated: Span,
+  new: String,
+) -> List(Edit) {
+  old = span.text(map.gleam_source, generated)
+  source = map.bea_source
+  case sourcemap.to_bea_span(map, generated) {
+    None -> []
+    Some(s) -> {
+      written = span.text(source, s)
+      cond {
+        // Code written by `@derive` follows the type by itself.
+        in_attribute(source, s.start) -> []
+        written == old <> ":" -> [shorthand(map, generated, s, old, new)]
+        written == old -> case shorthand_end(source, s.end) {
+          Some(end) -> [shorthand(map, generated, Span(s.start, end), old, new)]
+          None -> [Edit(s, new) | other_clauses(module, s, new)]
+        }
+        True -> case through_type(imports, source, s, old, new) {
+          Some(edit) -> [edit]
+          None -> narrowed(source, s, written, old, new)
+        }
+      }
+    }
+  }
+}
+
+/// Is `offset` on the line of an attribute (`@derive(decoder)`)?
+pub def in_attribute(source: String, offset: Int) -> Bool {
+  line = repair.line_before(source, offset)
+  string.starts_with(line, "@") and not string.contains(line, ")")
+}
+
+/// After a name that ends at `offset`: the end of the `:` that makes it a
+/// label shorthand (`x:,` or `x:)`), if it is one.
+def shorthand_end(source: String, offset: Int) -> Option(Int) {
+  case repair.char_at(source, offset) {
+    ":" -> case repair.char_at(source, skip_spaces(source, offset + 1)) {
+      "," | ")" -> Some(offset + 1)
+      _ -> None
+    }
+    _ -> None
+  }
+}
+
+def skip_spaces(source: String, offset: Int) -> Int {
+  case repair.char_at(source, offset) {
+    " " | "\n" | "\t" | "\r" -> skip_spaces(source, offset + 1)
+    _ -> offset
+  }
+}
+
+/// `x:` (at `s`, colon included) is `x: x` in Gleam. Renaming the label
+/// leaves the variable as it was, and the other way round: the shorthand
+/// is written out.
+def shorthand(
+  map: SourceMap,
+  generated: Span,
+  s: Span,
+  old: String,
+  new: String,
+) -> Edit {
+  after = skip_spaces(map.gleam_source, generated.end)
+  case repair.char_at(map.gleam_source, after) {
+    ":" -> Edit(s, new <> ": " <> old)
+    _ -> Edit(s, old <> ": " <> new)
+  }
+}
+
+/// The names of the other clauses of the function whose first clause is
+/// named at `s`.
+pub def other_clauses(module: ast.Module, s: Span, new: String) -> List(Edit) {
+  list.flat_map(module.items, fn(item) {
+    case item {
+      ast.Function(clauses: [first | rest] | _) if first.name_span == s ->
+        list.map(rest, fn(c) { Edit(c.name_span, new) })
+      _ -> []
+    }
+  })
+}
+
+/// `guest` in `User.guest`, for Gleam's `user_guest`. With a new name that
+/// still belongs to the type (`user_anonymous`), the part after the type
+/// changes; with any other, the function is called by its name.
+def through_type(
+  imports: Imports,
+  source: String,
+  s: Span,
+  old: String,
+  new: String,
+) -> Option(Edit) {
+  // Gleam's name can map onto the name after the type, or onto all of
+  // `User.guest` (for a type of the module itself).
+  case assist.type_context(imports, source, s.end) {
+    Some(context) if s.start <= context.start -> {
+      name = Span(context.start, s.end)
+      case context.prefix <> span.text(source, name) == old {
+        False -> None
+        True -> case string.starts_with(
+          new,
+          context.prefix,
+        ) and new != context.prefix {
+          True ->
+            Some(
+              Edit(name, string.drop_start(new, string.length(context.prefix))),
+            )
+          False -> {
+            type_start = repair.word_start(source, name.start - 1)
+            qualifier = case repair.char_before(
+              source,
+              type_start,
+            ), context.qualifier {
+              ".", _ -> ""
+              _, Ok(module) -> module <> "."
+              _, Error(_) -> ""
+            }
+            Some(Edit(Span(type_start, name.end), qualifier <> new))
+          }
+        }
+      }
+    }
+    _ -> None
+  }
+}
+
+/// A Gleam name mapped onto more than its Bea name, which starts there: a
+/// record's field (`name: String`).
+def narrowed(
+  source: String,
+  s: Span,
+  written: String,
+  old: String,
+  new: String,
+) -> List(Edit) {
+  end = s.start + string.byte_size(old)
+  case old != "" and string.starts_with(written, old) and repair.word_end(
+    source,
+    end,
+  ) == end {
+    True -> [Edit(Span(s.start, end), new)]
+    False -> []
+  }
+}
+
+// --- Records and the functions of a type ------------------------------------------
+
+/// A type of a module, being renamed.
+pub type Renamed {
+  Renamed(
+    /// Its module, e.g. `app/users`.
+    home: String,
+    old: String,
+    new: String,
+    /// Written `type User { field: Type }`: its constructor is the same
+    /// name in Bea, and is renamed with it.
+    record: Bool,
+  )
+}
+
+/// Does one of Gleam's edits to `module` (named `home`) rename a type, or
+/// the constructor of a record? `generated` is the edit, `new` its text.
+pub def renamed_type(
+  map: SourceMap,
+  module: ast.Module,
+  home: String,
+  generated: Span,
+  new: String,
+) -> Option(Renamed) {
+  old = span.text(map.gleam_source, generated)
+  source = map.bea_source
+  sourcemap.to_bea_span(map, generated)
+  |> option.then(fn(s) {
+    list.find_map(module.items, fn(item) {
+      case item {
+        ast.CustomType(name:, name_span:, variants: | _) if name == old -> {
+          record = case variants {
+            [v] ->
+              v.name == name and repair.char_at(source, v.span.start) == "{"
+            _ -> False
+          }
+          on_constructor = case variants {
+            [v] -> record and v.span.start <= s.start and s.end <= v.span.end
+            _ -> False
+          }
+          case name_span == s or on_constructor {
+            True -> Ok(Renamed(home, old, new, record))
+            False -> Error(Nil)
+          }
+        }
+        ast.TypeAlias(name:, name_span: | _) | ast.ExternalType(name:, name_span: | _) if name == old and name_span == s ->
+          Ok(Renamed(home, old, new, False))
+        _ -> Error(Nil)
+      }
+    })
+    |> option.from_result
+  })
+}
+
+/// What renaming a type changes in one Bea module (`module_name`, whose
+/// source is `source`) beyond Gleam's own edits:
+///
+/// - `User.decoder()`, the type's functions reached through it, anywhere:
+///   the function is `member_decoder` once the type is `Member`;
+/// - for a record, every other mention of the name: its constructor is
+///   that name too;
+/// - the type's own functions written by hand (`user_guest`, listed in
+///   `functions`), which keep belonging to it as `member_guest`.
+pub def type_edits(
+  renamed: Renamed,
+  functions: List(String),
+  module_name: String,
+  source: String,
+) -> List(Edit) {
+  imports = assist.imports(source)
+  is_home = module_name == renamed.home
+  from_home = fn(qualifier: String) {
+    dict.get(imports.modules, qualifier) == Ok(renamed.home)
+  }
+  type_here =
+    is_home or case dict.get(imports.types, renamed.old) {
+      Ok((qualifier, original)) ->
+        original == renamed.old and from_home(qualifier)
+      Error(_) -> False
+    }
+  constructor_here =
+    is_home or dict.get(imports.values, renamed.old) == Ok(renamed.home)
+  old_prefix = deriving.function_name(renamed.old, "")
+  new_prefix = deriving.function_name(renamed.new, "")
+  walk(
+    flatten(lexer.lex(source).tokens),
+    lexer.Eof,
+    lexer.Eof,
+    [],
+    fn(before2, before, token, after) {
+      qualified = case before2, before {
+        lexer.Name(q), lexer.Dot -> Some(q)
+        _, _ -> None
+      }
+      member = before == lexer.Dot and qualified == None
+      case token.kind {
+        lexer.UpName(name) if name == renamed.old -> {
+          through = case after {
+            [lexer.Dot, lexer.Name(_) | _] -> True
+            _ -> False
+          }
+          refers = case qualified {
+            Some(q) -> from_home(q)
+            None ->
+              not member and case through, renamed.record {
+                True, _ -> type_here
+                False, True -> type_here or constructor_here
+                False, False -> False
+              }
+          }
+          case refers and {
+            through or renamed.record
+          } {
+            True -> Some(Edit(token.span, renamed.new))
+            False -> None
+          }
+        }
+        lexer.Name(name) -> {
+          refers = case qualified {
+            Some(q) -> from_home(q)
+            None ->
+              not member and {
+                is_home or dict.get(imports.values, name) == Ok(renamed.home)
+              }
+          }
+          case refers and list.contains(functions, name) {
+            True ->
+              Some(
+                Edit(
+                  token.span,
+                  new_prefix <> string.drop_start(
+                    name,
+                    string.length(old_prefix),
+                  ),
+                ),
+              )
+            False -> None
+          }
+        }
+        _ -> None
+      }
+    },
+  )
+}
+
+/// The functions of `renamed` written by hand in its module (`home`, the
+/// module's tree) that some module of the project reaches through the type
+/// (`User.guest` for `user_guest`): `sources` are the project's Bea modules,
+/// as `(module name, source)`. Functions named like the type's by chance
+/// (`user_agent`) and never used that way are left alone.
+pub def type_functions(
+  renamed: Renamed,
+  home: ast.Module,
+  sources: List((String, String)),
+) -> List(String) {
+  prefix = deriving.function_name(renamed.old, "")
+  derived = list.flat_map(home.items, fn(item) {
+    case item {
+      ast.CustomType(name:, attributes: | _) if name == renamed.old ->
+        list.flat_map(attributes, fn(a) {
+          case a.name {
+            "derive" ->
+              list.filter_map(a.args, fn(arg) {
+                case arg {
+                  ast.AttrName(n, _) -> Ok(prefix <> n)
+                  _ -> Error(Nil)
+                }
+              })
+            _ -> []
+          }
+        })
+      _ -> []
+    }
+  })
+  written = list.filter_map(home.items, fn(item) {
+    case item {
+      ast.Function(name: | _) -> case string.starts_with(
+        name,
+        prefix,
+      ) and name != prefix and not list.contains(derived, name) {
+        True -> Ok(name)
+        False -> Error(Nil)
+      }
+      _ -> Error(Nil)
+    }
+  })
+  used = list.flat_map(sources, fn(module) {
+    (module_name, source) = module
+    imports = assist.imports(source)
+    is_home = module_name == renamed.home
+    walk(
+      flatten(lexer.lex(source).tokens),
+      lexer.Eof,
+      lexer.Eof,
+      [],
+      fn(before2, before, token, after) {
+        case token.kind, after {
+          lexer.UpName(name), [lexer.Dot, lexer.Name(function) | _] if name == renamed.old -> {
+            refers = case before2, before {
+              lexer.Name(q), lexer.Dot ->
+                dict.get(imports.modules, q) == Ok(renamed.home)
+              _, lexer.Dot -> False
+              _, _ ->
+                is_home or case dict.get(imports.types, name) {
+                  Ok((q, original)) ->
+                    original == name and dict.get(imports.modules, q) == Ok(
+                      renamed.home,
+                    )
+                  Error(_) -> False
+                }
+            }
+            case refers {
+              True -> Some(prefix <> function)
+              False -> None
+            }
+          }
+          _, _ -> None
+        }
+      },
+    )
+  })
+  list.filter(written, list.contains(used, _))
+}
+
+/// Tokens in source order, with those of string interpolations in place.
+def flatten(tokens: List(Token)) -> List(Token) {
+  list.flat_map(tokens, fn(token) {
+    case token.kind {
+      lexer.Str(parts) ->
+        list.flat_map(parts, fn(part) {
+          case part {
+            lexer.StrCode(tokens: | _) -> flatten(tokens)
+            lexer.StrText(| _) -> []
+          }
+        })
+      _ -> [token]
+    }
+  })
+}
+
+/// Calls `f` for every token with the kinds of the two tokens before it and
+/// of those after it, and keeps what it returns.
+def walk(
+  tokens: List(Token),
+  before2: lexer.Kind,
+  before: lexer.Kind,
+  acc: List(a),
+  f: fn(lexer.Kind, lexer.Kind, Token, List(lexer.Kind)) -> Option(a),
+) -> List(a) {
+  case tokens {
+    [] -> list.reverse(acc)
+    [token | rest] -> {
+      after = list.take(rest, 2) |> list.map(fn(t) { t.kind })
+      acc = case f(before2, before, token, after) {
+        Some(found) -> [found | acc]
+        None -> acc
+      }
+      walk(rest, before, token.kind, acc, f)
+    }
+  }
+}
+
+// --- Putting edits together -----------------------------------------------------------
+
+/// Edits without duplicates, and without any that overlaps an earlier one
+/// (Gleam's own come first, so they win), in source order.
+pub def merge(edits: List(Edit)) -> List(Edit) {
+  list.fold(edits, [], fn(kept: List(Edit), edit: Edit) {
+    case list.any(kept, fn(k) {
+      edit.span.start < k.span.end and k.span.start < edit.span.end
+    }) {
+      True -> kept
+      False -> [edit | kept]
+    }
+  })
+  |> list.sort(fn(a, b) { int.compare(a.span.start, b.span.start) })
+}

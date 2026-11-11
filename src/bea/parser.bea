@@ -63,7 +63,12 @@ pub def parse_module(source: String) -> ParseResult {
   ParseResult(
     module: ast.Module(items, module_doc),
     comments: lexed.comments,
-    errors: list.flatten([lexed.errors, reserved_words(lexed.tokens), errors]),
+    errors: list.flatten([
+      lexed.errors,
+      reserved_words(lexed.tokens),
+      errors,
+      scattered_clauses(items, dict.new()),
+    ]),
   )
 }
 
@@ -1388,7 +1393,7 @@ def primary(ts: Tokens) -> Parsed(Expr) {
           "`return` can only be used as a statement",
         )
         |> diagnostic.with_hint(
-          "Put the return on its own line inside a block: `{ return x }`.",
+          "A `return` is a statement: put it on its own line in a block (`{ return x }`), or right after the `->` of a `case`, `cond` or `fn` clause.",
         ),
       )
     _ -> Error(unexpected(peek(ts), "an expression"))
@@ -1615,10 +1620,24 @@ def cond_clauses(
         },
       )
       use (_, rest) <- result.try(expect(rest, lexer.Arrow, "`->`"))
-      use (body, rest) <- result.try(expression(rest))
+      use (body, rest) <- result.try(clause_body(rest))
       clause = ast.CondClause(sp(condition.span, body.span), condition, body)
       cond_clauses(rest, [clause | acc])
     }
+  }
+}
+
+/// What follows the `->` of a `case`, `cond` or `fn { ... }` clause: an
+/// expression, or a `return`, which needs no braces there (`_ -> return x`
+/// is `_ -> { return x }`). The block's span is the statement's, which is
+/// how the formatter knows there were no braces.
+def clause_body(ts: Tokens) -> Parsed(Expr) {
+  case ts {
+    [Token(lexer.Return, _, _) | _] -> {
+      use (stmt, rest) <- result.try(plain_statement(ts))
+      Ok((ast.Block(ast.statement_span(stmt), [stmt]), rest))
+    }
+    _ -> expression(ts)
   }
 }
 
@@ -1659,7 +1678,7 @@ def case_clauses(
         },
       )
       use (_, ts) <- result.try(expect(ts, lexer.Arrow, "`->`"))
-      use (body, ts) <- result.try(expression(ts))
+      use (body, ts) <- result.try(clause_body(ts))
       clause = ast.CaseClause(sp(start, body.span), alternatives, guard, body)
       case_clauses(ts, arity, [clause | acc])
     }
@@ -2055,6 +2074,42 @@ def collapse_clauses(items: List(Item)) -> List(Item) {
       ])
     [it | rest] -> [it | collapse_clauses(rest)]
     [] -> []
+  }
+}
+
+/// The clauses of a function are consecutive `def`s. One further down, after
+/// another definition, would be a second function of the same name, which
+/// Gleam reports as a duplicate definition without a word about clauses.
+/// (Functions defined once per target with `@target` are left to Gleam.)
+def scattered_clauses(
+  items: List(Item),
+  seen: Dict(String, Span),
+) -> List(Diagnostic) {
+  case items {
+    [] -> []
+    [ast.Function(name:, name_span:, clauses: | _) | rest] -> {
+      per_target = list.any(clauses, fn(c) {
+        list.any(c.attributes, fn(a) { a.name == "target" })
+      })
+      case dict.get(seen, name), per_target {
+        _, True -> scattered_clauses(rest, seen)
+        Error(_), False ->
+          scattered_clauses(rest, dict.insert(seen, name, name_span))
+        Ok(_), False ->
+          [
+            diagnostic.error(
+              "Clauses apart",
+              name_span,
+              "`" <> name <> "` is already defined further up, with other definitions in between",
+            )
+            |> diagnostic.with_hint(
+              "The clauses of a function are consecutive `def`s: move this one next to the others, or give it another name.",
+            ) |
+            scattered_clauses(rest, seen)
+          ]
+      }
+    }
+    [_ | rest] -> scattered_clauses(rest, seen)
   }
 }
 

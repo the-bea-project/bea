@@ -1,2 +1,13 @@
-node_modules/.bin/**
+# The extension is bundled into dist/extension.js: only it, the grammar, the
+# snippets, the icons and the manifest go into the .vsix.
+node_modules/**
+extension.js
+test/**
+scripts/**
+package-lock.json
+.gitignore
 **/*.map
+*.vsix
+
+.vscode-test/**
+.vscode/**

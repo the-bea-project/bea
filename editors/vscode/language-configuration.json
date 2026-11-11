@@ -3,23 +3,79 @@
     "lineComment": "//"
   },
   "brackets": [
-    ["{", "}"],
-    ["[", "]"],
-    ["(", ")"]
+    [
+      "{",
+      "}"
+    ],
+    [
+      "[",
+      "]"
+    ],
+    [
+      "(",
+      ")"
+    ]
   ],
   "autoClosingPairs": [
-    { "open": "{", "close": "}" },
-    { "open": "[", "close": "]" },
-    { "open": "(", "close": ")" },
-    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
-    { "open": "<<", "close": ">>", "notIn": ["string", "comment"] }
+    {
+      "open": "{",
+      "close": "}"
+    },
+    {
+      "open": "[",
+      "close": "]"
+    },
+    {
+      "open": "(",
+      "close": ")"
+    },
+    {
+      "open": "\"",
+      "close": "\"",
+      "notIn": [
+        "string",
+        "comment"
+      ]
+    },
+    {
+      "open": "`",
+      "close": "`",
+      "notIn": [
+        "string",
+        "comment"
+      ]
+    },
+    {
+      "open": "<<",
+      "close": ">>",
+      "notIn": [
+        "string",
+        "comment"
+      ]
+    }
   ],
   "autoCloseBefore": ";:.,=}])>| \n\t",
   "surroundingPairs": [
-    ["{", "}"],
-    ["[", "]"],
-    ["(", ")"],
-    ["\"", "\""]
+    [
+      "{",
+      "}"
+    ],
+    [
+      "[",
+      "]"
+    ],
+    [
+      "(",
+      ")"
+    ],
+    [
+      "\"",
+      "\""
+    ],
+    [
+      "`",
+      "`"
+    ]
   ],
   "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
   "indentationRules": {
@@ -27,7 +83,39 @@
     "decreaseIndentPattern": "^\\s*[}\\])]"
   },
   "onEnterRules": [
-    { "beforeText": "^\\s*////", "action": { "indent": "none", "appendText": "//// " } },
-    { "beforeText": "^\\s*///", "action": { "indent": "none", "appendText": "/// " } }
-  ]
+    {
+      "beforeText": "^\\s*////",
+      "action": {
+        "indent": "none",
+        "appendText": "//// "
+      }
+    },
+    {
+      "beforeText": "^\\s*///",
+      "action": {
+        "indent": "none",
+        "appendText": "/// "
+      }
+    }
+  ],
+  "colorizedBracketPairs": [
+    [
+      "{",
+      "}"
+    ],
+    [
+      "[",
+      "]"
+    ],
+    [
+      "(",
+      ")"
+    ]
+  ],
+  "folding": {
+    "markers": {
+      "start": "^\\s*//\\s*#?region\\b",
+      "end": "^\\s*//\\s*#?endregion\\b"
+    }
+  }
 }

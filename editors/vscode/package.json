@@ -1,19 +1,36 @@
 {
   "name": "bea-vscode",
-  "displayName": "Bea Language Support",
-  "description": "Syntax highlighting, diagnostics, completion, navigation and formatting for Bea",
-  "version": "0.3.0",
+  "displayName": "Bea Programming Toolkit",
+  "description": "Syntax highlighting, diagnostics, completion, navigation, rename, formatting, snippets and tasks for Bea",
+  "version": "0.5.0",
   "icon": "./icons/beatrix.png",
-  "publisher": "bea-lang",
+  "publisher": "adimj11",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/the-bea-project/bea.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://the-bea-project.github.io/website/",
+  "bugs": {
+    "url": "https://github.com/the-bea-project/bea/issues"
+  },
+  "keywords": [
+    "bea",
+    "gleam",
+    "erlang",
+    "beam",
+    "language server"
+  ],
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
     "Programming Languages",
-    "Formatters"
+    "Formatters",
+    "Snippets"
   ],
-  "main": "./extension.js",
+  "main": "./dist/extension.js",
   "activationEvents": [
     "workspaceContains:**/bea.toml"
   ],
@@ -21,8 +38,13 @@
     "languages": [
       {
         "id": "bea",
-        "aliases": ["Bea", "bea"],
-        "extensions": [".bea"],
+        "aliases": [
+          "Bea",
+          "bea"
+        ],
+        "extensions": [
+          ".bea"
+        ],
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icons/beatrix.svg",
@@ -35,6 +57,23 @@
         "language": "bea",
         "scopeName": "source.bea",
         "path": "./syntaxes/bea.tmLanguage.json"
+      },
+      {
+        "comment": "```bea code blocks in Markdown",
+        "scopeName": "markdown.bea.codeblock",
+        "path": "./syntaxes/bea.markdown.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.bea": "bea"
+        }
+      }
+    ],
+    "snippets": [
+      {
+        "language": "bea",
+        "path": "./snippets/bea.json"
       }
     ],
     "configuration": {
@@ -43,23 +82,29 @@
         "bea.path": {
           "type": "string",
           "default": "bea",
-          "description": "Path to the `bea` executable used to run the language server."
+          "scope": "machine-overridable",
+          "markdownDescription": "Path to the `bea` executable, which is also the language server (`bea lsp`)."
         },
         "bea.gleamPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the `gleam` executable (defaults to `gleam` on the PATH)."
+          "scope": "machine-overridable",
+          "markdownDescription": "Path to the `gleam` executable (defaults to `gleam` on the PATH)."
         },
         "bea.trace.server": {
           "type": "string",
-          "enum": ["off", "messages", "verbose"],
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
           "default": "off",
-          "description": "Trace the communication between VS Code and the Bea language server."
+          "description": "Trace the communication between VS Code and the Bea language server, in the “Bea Language Server” output."
         },
         "bea.completion.callParentheses": {
           "type": "boolean",
           "default": true,
-          "description": "Complete functions with `()` and show their signature, with the cursor between the parentheses."
+          "markdownDescription": "Complete functions with `()` and show their signature, with the cursor between the parentheses."
         },
         "bea.format.organizeImports": {
           "type": "boolean",
@@ -74,35 +119,164 @@
         "editor.insertSpaces": true,
         "editor.wordBasedSuggestions": "off",
         "editor.suggest.showWords": false,
-        "editor.quickSuggestions": { "other": "on", "comments": "off", "strings": "off" },
+        "editor.quickSuggestions": {
+          "other": "on",
+          "comments": "off",
+          "strings": "off"
+        },
         "editor.suggestSelection": "first",
-        "editor.parameterHints.enabled": true
+        "editor.parameterHints.enabled": true,
+        "editor.defaultFormatter": "bea-lang.bea-vscode"
       }
     },
     "commands": [
       {
         "command": "bea.restartServer",
-        "title": "Bea: Restart Language Server"
+        "title": "Restart Language Server",
+        "category": "Bea"
+      },
+      {
+        "command": "bea.showServerOutput",
+        "title": "Show Language Server Output",
+        "category": "Bea"
       },
       {
         "command": "bea.showGeneratedGleam",
-        "title": "Bea: Show Generated Gleam",
+        "title": "Show Generated Gleam",
+        "category": "Bea",
+        "icon": "$(open-preview)",
+        "enablement": "editorLangId == bea"
+      },
+      {
+        "command": "bea.build",
+        "title": "Build Project",
+        "category": "Bea"
+      },
+      {
+        "command": "bea.check",
+        "title": "Check Project",
+        "category": "Bea"
+      },
+      {
+        "command": "bea.test",
+        "title": "Run Tests",
+        "category": "Bea"
+      },
+      {
+        "command": "bea.run",
+        "title": "Run Project",
+        "category": "Bea"
+      },
+      {
+        "command": "bea.runFile",
+        "title": "Run This Module",
+        "category": "Bea",
+        "icon": "$(play)",
         "enablement": "editorLangId == bea"
       }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "bea.showGeneratedGleam", "when": "editorLangId == bea" }
+        {
+          "command": "bea.showGeneratedGleam",
+          "when": "editorLangId == bea"
+        },
+        {
+          "command": "bea.runFile",
+          "when": "editorLangId == bea"
+        }
+      ],
+      "editor/title/run": [
+        {
+          "command": "bea.runFile",
+          "when": "editorLangId == bea",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "bea.showGeneratedGleam",
+          "when": "editorLangId == bea",
+          "group": "navigation@2"
+        }
       ]
-    }
+    },
+    "taskDefinitions": [
+      {
+        "type": "bea",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The bea command: build, check, test, run, format..."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The whole command line after `bea`, when it is more than the command (e.g. [\"run\", \"-m\", \"app/seed\"])."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "The project's directory, relative to the workspace folder, when it isn't the folder itself."
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "bea",
+        "label": "Bea and Gleam compiler errors",
+        "owner": "bea-task",
+        "source": "bea",
+        "fileLocation": [
+          "search",
+          {
+            "include": [
+              "${workspaceFolder}"
+            ],
+            "exclude": [
+              "${workspaceFolder}/**/.beabuild",
+              "${workspaceFolder}/**/build",
+              "${workspaceFolder}/**/node_modules"
+            ]
+          }
+        ],
+        "pattern": [
+          {
+            "regexp": "^(error|warning): (.*)$",
+            "severity": 1,
+            "message": 2
+          },
+          {
+            "regexp": "^\\s+┌─ (.+):(\\d+):(\\d+)$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
+      }
+    ]
   },
   "scripts": {
-    "package": "vsce package"
+    "build": "esbuild extension.js --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify",
+    "test": "node test/grammar.test.js && node test/manifest.test.js",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies --skip-license",
+    "install-extension": "node scripts/install.js",
+    "test:vscode": "node test/vscode/run.js"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.2.1"
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.25.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.1.0"
   }
 }

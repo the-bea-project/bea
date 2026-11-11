@@ -104,6 +104,7 @@ my_app/
 | `bea publish` | Publish to Hex (as the generated Gleam package) |
 | `bea hex ...` | Hex account commands |
 | `bea clean` | Delete `.beabuild/` |
+| `bea docs [--out DIR]` | Generate a static HTML reference of the public API |
 | `bea lsp` | Language server for editors |
 
 Flags Bea doesn't know are passed to Gleam. Errors from Gleam are rewritten to
@@ -396,7 +397,25 @@ def count(_, acc) {
 ```
 
 Clauses become a single Gleam function with a `case`, so recursion in tail
-position stays tail-call optimised.
+position stays tail-call optimised. The clauses of a function are next to
+each other: a `def` of the same name further down, after another definition,
+is reported (*Clauses apart*) rather than taken for a second function.
+
+Anonymous functions are `fn(x) { ... }`, or clauses directly, which reads
+well in a pipeline:
+
+```bea
+names |> list.map(fn(name) { string.uppercase(name) })
+
+codes |> list.try_map(fn {
+  "" -> return Ok(0)              // leaves the anonymous function
+  "x" <> rest -> {
+    n = int.parse(rest)?          // so does `?`
+    Ok(n * 16)
+  }
+  code -> int.parse(code)
+})
+```
 
 ### Variables and patterns
 
@@ -457,6 +476,17 @@ def find_user(id: Int) -> Result(User, String) {
 }
 ```
 
+A `return` is a statement, so it goes on its own line in a block. The one
+other place is right after the `->` of a `case`, `cond` or `fn` clause, where
+`pattern -> return x` is short for `pattern -> { return x }`:
+
+```bea
+user = case lookup(id) {
+  Some(u) -> u
+  None -> return Error("not found")
+}
+```
+
 Early returns compile to `bool.guard`/`bool.lazy_guard` or nested `case`s;
 the returned expression is only evaluated when the branch is taken.
 
@@ -507,7 +537,16 @@ function's own guards stop at that function).
   explicit `else return x`, and can go on the next line when it is long.
 
 Guards compile to plain `case` expressions: the rest of the block becomes
-the matching branch.
+the matching branch. So a guard needs a rest: one that ends a function with
+a return type has no value to give when it passes, and is reported (*Guard
+without a continuation*). Finish with that value:
+
+```bea
+def positive(n: Int) -> Result(Int, String) {
+  n > 0 else Error("not positive")
+  Ok(n)
+}
+```
 
 #### Middleware
 
@@ -839,12 +878,18 @@ evaluated when the assertion fails.
 - Type errors in code with early returns are sometimes reported on the `if`
   holding the `return` rather than on the line Gleam finds inconsistent,
   because Gleam sees the rest of the function as the guard's continuation.
+- After `x = case ... { ... }` (or `if`) with an early `return` in some
+  branches, the code that follows goes into the branch that continues. When
+  two or more branches continue (or the one that does binds a name the
+  following code uses for something else), that code becomes a function
+  taking `x`, and Gleam, which infers a function before its calls, doesn't
+  know `x`'s type in it: `x.field` is then "Unknown type for record access".
+  Say the type: `user: User = case ...`.
 - Doc comments on individual record fields aren't passed on to Gleam.
-- `bea docs` isn't implemented; run `gleam docs build` inside `.beabuild/`
-  if you need it. Tests are Gleam modules (`bea test` runs them); test
-  modules written in Bea aren't supported yet.
-- Path dependencies (`{ path = "..." }`) are resolved from `.beabuild/`, so
-  relative paths need a `../` (or use an absolute path).
+- Tests are Gleam modules (`bea test` runs them); test modules written in
+  Bea aren't supported yet.
+- `?` unwraps a `Result`. For an `Option`, use a guard: `Some(user) =
+  find(id) else Error("unknown user")`.
 - Tools that compile the project themselves by running `gleam build` in the
   current directory don't understand `.bea` files; tools that only use their
   own code and the project's files (like Marmot) work.
@@ -880,7 +925,26 @@ IDE features on `.bea` files:
   written (`case x|` before its `{`, a clause guard or `cond` condition
   before its `->`, `if x|` before its block); in `case` patterns, completion
   of constructors
-- document symbols, and formatting (Bea's own formatter), which also
+- what only exists in Bea:
+  - after `User.`, the functions of the type (`decoder`, `guest`...), derived
+    or written by hand, by the name they have through the type, also for
+    `users.User.` and while the file doesn't compile;
+  - after `@`, the attributes; inside `@derive(`, the deriver modules (those
+    exporting `record`, `field` and `done`), with the import of one that
+    isn't imported yet; inside `@external(` and `@target(`, the targets;
+  - keywords: `return`, `case`, `cond`... in a function; `def`, `pub`,
+    `type`... at the top level, where there is nothing else to complete;
+  - hover on a deriver in `@derive(...)` says which function it defines,
+    and go to definition opens the deriver's module
+- rename in Bea terms (`bea/lsp/rename`): every clause of a function, from
+  any of them; a record's type *and* constructor, which are one name in Bea,
+  with the functions reached through the type (`User.guest()` becomes
+  `Member.guest()`, `user_guest` becomes `member_guest`) in every module;
+  `Point(x:, y:)` keeps its labels when a variable is renamed (`Point(x:
+  left, y:)`) and its variables when a field is; a new name typed on
+  `User.guest` names the part after the type; nothing `@derive` wrote is
+  ever edited. References and highlights list every clause too
+- document symbols (a record's fields under it), and formatting (Bea's own formatter), which also
   **organises imports**, like `goimports`: the standard library
   (`gleam/...`), other dependencies and the project's own modules in sorted
   groups separated by a blank line; unused imports and unqualified names
@@ -889,9 +953,14 @@ IDE features on `.bea` files:
   be meant, nothing is added. Turn it off with `bea.format.organizeImports`
   in VS Code (initialization option `format.organizeImports`).
 
-**VS Code**: see `editors/vscode` (`npm install && npx vsce package`). It
-also has **Bea: Show Generated Gleam** to see what the current buffer compiles
-to.
+**VS Code**: the extension is in `editors/vscode`; `scripts/package_vscode.sh`
+builds `editors/vscode/bea-vscode-<version>.vsix` (`--install` also installs
+it; by hand: `npm ci && npm run package && npm run install-extension` in that
+folder). Besides the language server it has syntax highlighting (also of
+```` ```bea ```` blocks in Markdown), snippets, tasks for `bea build`, `check`,
+`test` and `run` with the compiler's errors in the Problems panel, and the
+commands **Bea: Show Generated Gleam** (what the current buffer compiles to)
+and **Bea: Run This Module**. See [editors/vscode/README.md](editors/vscode/README.md).
 
 **Neovim** (nvim-lspconfig style):
 
@@ -963,6 +1032,8 @@ repository is a Bea project like any other, built by a `bea`
 | `bea/lsp/*` | JSON, JSON-RPC transport, the proxying language server |
 | `bea/lsp/repair` | Makes the buffer being typed compile (placeholder, closing brackets), finds the call around the cursor |
 | `bea/lsp/index` | Public API of the project and its dependencies (parameter names, docs, unimported values), FFI lookup |
+| `bea/lsp/assist` | Imports of a document, names reached through a type, attribute and keyword completion contexts, Bea style hovers and signatures |
+| `bea/lsp/rename` | Gleam's rename edits as edits to the Bea code: clauses, label shorthands, records, functions through their type |
 | `bea_signal`, `bea_ffi` | Ctrl+C forwarding, child processes with a watchdog |
 
 ## Development
@@ -982,6 +1053,7 @@ export PATH=$PWD/scripts:$PATH  # from here on, `bea` is this checkout's compile
 scripts/test_examples.sh        # fixtures, exercism examples, formatter, via the CLI
 scripts/test_tooling.sh         # bea run -m with Gleam tools, generated code, bea pack, bea test (BEA_TEST_MARMOT=1: also Marmot; BEA_TEST_GLEEPACK=1: also gleepack)
 python3 test/lsp/test_lsp.py    # language server integration test
+scripts/package_vscode.sh       # the VS Code extension: tests its grammar, builds the .vsix
 python3 test/cli/test_interrupt.py  # Ctrl+C in `bea run` leaves the terminal alone
 python3 test/cli/test_password_prompt.py build/bea  # Gleam can ask for the Hex password (a packed bea)
 bea pack                        # the compiler as a standalone executable, build/bea (needs gleepack)

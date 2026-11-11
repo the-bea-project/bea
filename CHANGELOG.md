@@ -4,6 +4,83 @@ All notable changes to Bea are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Bea uses
 [semantic versioning](https://semver.org/).
 
+## [0.5.0]
+
+### Added
+
+- **`return` as a clause body.** `pattern -> return value` after the `->` of
+  a `case`, `cond` or `fn` clause, short for `pattern -> { return value }`
+  (it was "Unexpected `return`"). The formatter keeps whichever you wrote.
+- **Language server: the functions of a type.** After `User.` (and
+  `users.User.`) completion offers the type's functions, derived or written
+  by hand, by their name through the type (`decoder`, `guest`), with their
+  signature and documentation, also while the file doesn't compile. It used
+  to list everything in the type's module, as `users.user_guest`.
+- **Language server: attributes and keywords.** Completion of attributes
+  after `@`; of deriver modules inside `@derive(` (adding the import of one
+  that isn't imported); of the targets in `@external(` and `@target(`; of
+  Bea's keywords, in functions and at the top level. Hover on a deriver says
+  what it defines, go to definition opens its module. A record's fields are
+  its document symbols.
+- **VS Code extension** (`editors/vscode`): snippets; tasks and commands for
+  `bea build`, `check`, `test` and `run` (**Bea: Run This Module** for the
+  file you are in), with a `$bea` problem matcher; highlighting of
+  ```` ```bea ```` blocks in Markdown; a status item with the `bea` version,
+  and a message with what to do when `bea` isn't installed. The client is
+  bundled, and `scripts/package_vscode.sh` (or `npm run package`) builds the
+  `.vsix`. `npm test` runs the grammar on the repository's own code, and
+  `npm run test:vscode` tries the packaged extension in a real VS Code.
+
+### Changed
+
+- A clause of a function written after another definition is reported by
+  Bea as **Clauses apart**, on the stray clause. Gleam called it a
+  "Duplicate definition" in "a Gleam module".
+- A guard that ends a function with a return type is reported as **Guard
+  without a continuation**. It used to compile to a `case` whose branches
+  didn't agree, which Gleam reported as three type mismatches, none of them
+  on the guard. Functions returning `Nil`, or without a return type, can
+  still end with a guard.
+- The TextMate grammar follows the lexer more closely: braces and strings
+  inside `#{...}` no longer end the interpolation; unknown escapes are
+  marked; `\u{...}` and `\#` are escapes; `pair.0.1` is two tuple indexes,
+  not a float; derivers in `@derive(...)`, the targets of `@external`,
+  module paths of imports, labels (`name:`, also when the name is a keyword
+  such as `return:`) and discards (`_`, `_name`) have scopes of their own.
+
+### Fixed
+
+- `?`, `return` and `else` guards in the clauses of an anonymous function
+  (`fn { pattern -> body }`) were reported as "Unsupported `?`" /
+  "Unsupported return". They leave that function, as they do in
+  `fn(x) { ... }`.
+- `user = case find(id) { Ok(u) -> u  Error(_) -> return ... }` followed by
+  `user.name` failed with Gleam's "Unknown type for record access": the code
+  after the `case` was compiled as a function taking `user`, whose type
+  Gleam doesn't know yet there. It now goes into the one branch that reaches
+  it, as it already did for branches that bind nothing, unless it mentions a
+  name that branch binds. (With several branches reaching it, it is still a
+  function: see the README's known limitations.)
+- **Rename** in the language server broke code that uses what Bea adds to
+  Gleam:
+  - only the first clause of a function with several clauses was renamed,
+    and nothing could be renamed from a later clause; references and
+    highlights missed the other clauses too;
+  - renaming a variable or a field used as `Point(x:, y:)` dropped the
+    `:`, turning the labelled argument into a positional one;
+  - renaming a record's field replaced its type as well (`name: String`
+    became the new name), and the deriver's name in `@derive(decoder)`;
+    with a `@derive` on the type, a rename started on the field's
+    declaration only renamed the declaration;
+  - renaming a record's type left its constructor (and the other way
+    round), and overwrote the deriver's name with the type's;
+  - renaming `user_guest` to `user_anonymous` turned `User.guest()` into
+    `User.user_anonymous()`, and a new name typed on `User.guest` was given
+    to the function without its type's prefix.
+- `bea --version` said `0.0.0` when run through `scripts/bea`.
+- `test/docs_test.gleam` and `test/pack_test.gleam` weren't formatted, which
+  failed CI's `gleam format --check test`.
+
 ## [0.4.0]
 
 ### Added
@@ -115,6 +192,7 @@ All notable changes to Bea are documented here. The format follows
 
 The version before this changelog was started.
 
-[0.4.0]: https://github.com/the-bea-project/bea/compare/v0.3.0...HEAD
+[0.5.0]: https://github.com/the-bea-project/bea/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/the-bea-project/bea/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/the-bea-project/bea/compare/417b591...v0.3.0
 [0.2.0]: https://github.com/the-bea-project/bea/tree/417b591

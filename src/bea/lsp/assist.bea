@@ -131,6 +131,236 @@ def is_type_name(name: String) -> Bool {
   }
 }
 
+/// The functions of a type being named: `User.de|`, `users.User.|`.
+pub type TypeContext {
+  TypeContext(
+    /// The module the type is from, as it is called in the code; none for
+    /// a type of the document's own module.
+    qualifier: Result(String, Nil),
+    /// What the type's functions are called: `user_` for `User`.
+    prefix: String,
+    /// Where the name after the `.` starts.
+    start: Int,
+  )
+}
+
+/// The type whose function is named by the name that ends at `offset`, if
+/// that name comes after `Type.`.
+pub def type_context(
+  imports: Imports,
+  text: String,
+  offset: Int,
+) -> Option(TypeContext) {
+  start = repair.word_start(text, offset)
+  case repair.char_before(text, start) {
+    "." -> {
+      type_start = repair.word_start(text, start - 1)
+      type_name = repair.slice(text, type_start, start - 1)
+      case is_type_name(type_name) {
+        False -> None
+        True -> {
+          (qualifier, prefix) = through_type(
+            imports,
+            text,
+            Ok(type_name),
+            "",
+            start,
+          )
+          Some(TypeContext(qualifier, prefix, start))
+        }
+      }
+    }
+    _ -> None
+  }
+}
+
+/// The functions of a type among a module's values: those named
+/// `<prefix><name>`, with the name they have through the type.
+pub def type_functions(
+  entries: List(Entry),
+  prefix: String,
+) -> List((String, Entry)) {
+  list.filter_map(entries, fn(e) {
+    case e.kind != index.Constructor and string.starts_with(
+      e.name,
+      prefix,
+    ) and e.name != prefix {
+      True -> Ok((string.drop_start(e.name, string.length(prefix)), e))
+      False -> Error(Nil)
+    }
+  })
+}
+
+/// Everything a module defines, private functions and constants included:
+/// what the module itself can name.
+pub def own_entries(module: ast.Module, module_name: String) -> List(Entry) {
+  everything = list.map(module.items, fn(item) {
+    case item {
+      ast.Function(clauses: | _) ->
+        ast.Function(
+          item |
+          clauses: list.map(clauses, fn(c) {
+            ast.Clause(c | publicity: ast.Public)
+          }),
+        )
+      ast.Const(| _) -> ast.Const(item | publicity: ast.Public)
+      _ -> item
+    }
+  })
+  index.from_bea(module_name, ast.Module(everything, []))
+}
+
+// --- Attributes -----------------------------------------------------------------------
+
+/// The attributes Bea and Gleam know, with what completes after the name
+/// (a snippet) and what they are for.
+pub const attributes = [
+  (
+    "derive",
+    "derive($0)",
+    "Defines functions for a record from its fields, with a deriver module: `@derive(decoder)` on `User` defines `user_decoder()`, reached as `User.decoder()`.",
+  ),
+  (
+    "external",
+    "external(${1|erlang,javascript|}, \"$2\", \"$3\")",
+    "The function is implemented in Erlang or JavaScript: `@external(erlang, \"module\", \"function\")`.",
+  ),
+  (
+    "deprecated",
+    "deprecated(\"$1\")",
+    "Using this is reported as a warning, with the message.",
+  ),
+  (
+    "internal",
+    "internal",
+    "Public, but left out of the documentation and of completions in other packages.",
+  ),
+  (
+    "target",
+    "target(${1|erlang,javascript|})",
+    "Only compiled for this target.",
+  ),
+]
+
+/// What is being written in an attribute.
+pub type AttributeContext {
+  /// `@der|`: its name, which starts at `start`.
+  AttributeName(start: Int)
+  /// `@derive(decoder, enc|`: a deriver; `listed` are those before it.
+  Deriver(listed: List(String))
+  /// `@external(er|`, `@target(|`: a compile target.
+  Target
+}
+
+/// The attribute the cursor is in, when something can be completed there.
+pub def attribute_context(
+  text: String,
+  offset: Int,
+) -> Option(AttributeContext) {
+  case repair.line_before(text, offset) {
+    "@" <> rest -> case rest {
+      "derive(" <> arguments -> case string.contains(arguments, ")") {
+        True -> None
+        False -> {
+          names = string.split(arguments, ",") |> list.map(string.trim)
+          Some(Deriver(list.take(names, list.length(names) - 1)))
+        }
+      }
+      "external(" <> argument | "target(" <> argument -> case is_name(
+        string.trim_start(argument),
+      ) {
+        True -> Some(Target)
+        False -> None
+      }
+      _ -> case is_name(rest) {
+        True -> Some(AttributeName(offset - string.byte_size(rest)))
+        False -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+def is_name(text: String) -> Bool {
+  string.to_graphemes(text)
+  |> list.all(fn(c) {
+    string.contains(
+      "abcdefghijklmnopqrstuvwxyz0123456789_",
+      string.lowercase(c),
+    )
+  })
+}
+
+/// Bea's keywords that start a statement or an expression inside a
+/// function, and those that start a definition, for completion.
+pub const statement_keywords = [
+  "case",
+  "cond",
+  "if",
+  "else",
+  "return",
+  "use",
+  "fn",
+  "assert",
+  "echo",
+  "todo",
+  "panic",
+  "and",
+  "or",
+  "not",
+]
+
+pub const definition_keywords = [
+  "def",
+  "pub",
+  "type",
+  "const",
+  "import",
+  "opaque",
+]
+
+/// The keywords that can start (or continue, after `pub`) a definition
+/// whose first word is being typed at `offset`, at the top level of the
+/// module, with where that word starts. Gleam has nothing to say there: the
+/// module doesn't compile until the definition is written.
+pub def definition_start(
+  text: String,
+  offset: Int,
+) -> Option((Int, List(String))) {
+  start = repair.word_start(text, offset)
+  word = repair.slice(text, start, offset)
+  line = repair.line_before(text, offset)
+  candidates = case repair.open_at(text, offset), word {
+    [_ | _], _ | _, "" -> []
+    [], _ -> case string.drop_end(line, string.length(word)) |> string.trim {
+      "" -> definition_keywords
+      "pub" -> ["def", "type", "const", "opaque"]
+      "pub opaque" | "opaque" -> ["type"]
+      _ -> []
+    }
+  }
+  case list.filter(candidates, string.starts_with(_, word)) {
+    [] -> None
+    keywords -> Some((start, keywords))
+  }
+}
+
+/// The keywords to offer for `prefix` typed at `offset`: definitions at the
+/// top level of the module, statements inside a function.
+pub def keywords(text: String, offset: Int, prefix: String) -> List(String) {
+  candidates = case repair.open_at(text, offset) {
+    [] -> definition_keywords
+    _ -> statement_keywords
+  }
+  case prefix {
+    "" -> []
+    _ ->
+      list.filter(candidates, fn(k) {
+        string.starts_with(k, prefix) and k != prefix
+      })
+  }
+}
+
 /// The module a qualifier refers to: an import, or an automatically imported
 /// standard library module.
 pub def module_for(imports: Imports, qualifier: String) -> Option(String) {

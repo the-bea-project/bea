@@ -51,3 +51,18 @@ jobs:
         run: python3 test/lsp/test_lsp.py
       - name: Gleam's Hex password prompt (here, the message that it can't have one)
         run: python3 test/cli/test_password_prompt.py
+
+  vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Tests the grammar on the repository's Bea code and builds the .vsix.
+      - name: VS Code extension
+        run: scripts/package_vscode.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bea-vscode
+          path: editors/vscode/*.vsix

@@ -211,16 +211,24 @@ def inclusive(map: SourceMap, offset: Int, prefer_before: Bool) -> Option(Int) {
   }
 }
 
-/// The smallest mapping (by source length, then generated length).
+/// The smallest mapping by source length. Among those of one source span,
+/// the one generated as long as it was written wins (the code itself, as
+/// opposed to code made from it: a record's field is also the source of
+/// what `@derive` writes about it), then the shortest.
 def innermost(candidates: List(Mapping)) -> Option(Mapping) {
+  verbatim = fn(m: Mapping) { gen_len(m) == src_len(m) }
   list.fold(candidates, None, fn(best, m) {
     case best {
       None -> Some(m)
       Some(b) -> case int.compare(src_len(m), src_len(b)) {
         order.Lt -> Some(m)
-        order.Eq -> case gen_len(m) < gen_len(b) {
-          True -> Some(m)
-          False -> best
+        order.Eq -> case verbatim(m), verbatim(b) {
+          True, False -> Some(m)
+          False, True -> best
+          _, _ -> case gen_len(m) < gen_len(b) {
+            True -> Some(m)
+            False -> best
+          }
         }
         order.Gt -> best
       }

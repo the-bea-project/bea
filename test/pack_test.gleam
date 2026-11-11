@@ -123,10 +123,10 @@ pub fn windows_targets_get_one_exe_test() {
   assert pack.gleepack_output("/w/dist/app.EXE", windows) == "/w/dist/app"
   assert pack.gleepack_output("/w/dist/app", windows) == "/w/dist/app"
   // With Windows among several targets, the name is the base of all of them.
-  assert pack.gleepack_output(
-      "/w/dist/app.exe",
-      ["amd64-linux-otp-29.1.1", "amd64-win32-otp-29.1.1"],
-    )
+  assert pack.gleepack_output("/w/dist/app.exe", [
+      "amd64-linux-otp-29.1.1",
+      "amd64-win32-otp-29.1.1",
+    ])
     == "/w/dist/app"
   // Other targets keep the name as given.
   assert pack.gleepack_output("/w/dist/app.exe", ["amd64-linux-otp-29.1.1"])

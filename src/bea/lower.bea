@@ -194,6 +194,7 @@ def function(it: Item) -> (Item, List(Diagnostic)) {
       ]
     _, _ -> errors
   }
+  errors = list.append(trailing_guards(clauses), errors)
   arity = case clauses {
     [first | _] -> list.length(first.params)
     [] -> 0
@@ -431,6 +432,58 @@ def to_case(
   |> fn(c) { ast.Clause(c | span: first.span |> span.merge(span)) }
 }
 
+/// A guard takes the rest of its block as what happens when it passes. As
+/// the last statement of a function it has nothing to take, and the function
+/// would return `Nil` there: with a return type other than `Nil`, that is a
+/// mistake, which Gleam could only report as type mismatches between the
+/// branches of the `case`s the guards become. Without an annotation the
+/// function may well return `Nil`, and nothing is reported.
+def trailing_guards(clauses: List(Clause)) -> List(Diagnostic) {
+  returns_value = list.any(clauses, fn(c) {
+    case c.return_type {
+      None -> False
+      Some(ast.NamedType(module: None, name: "Nil", args: [] | _)) -> False
+      Some(_) -> True
+    }
+  })
+  case returns_value {
+    False -> []
+    True ->
+      list.flat_map(clauses, fn(c) { tail_guards(option.unwrap(c.body, [])) })
+  }
+}
+
+def tail_guards(stmts: List(Statement)) -> List(Diagnostic) {
+  case list.last(stmts) {
+    Ok(ast.Guard(span: | _)) ->
+      [
+        diagnostic.error(
+          "Guard without a continuation",
+          span,
+          "nothing follows this guard, so the function has no value to return when it passes",
+        )
+        |> diagnostic.with_hint(
+          "A guard only decides when to leave early. End the block with the value for when it passes, e.g. `Ok(value)`.",
+        ),
+      ]
+    Ok(ast.Expression(e)) -> tail_expr_guards(e)
+    _ -> []
+  }
+}
+
+def tail_expr_guards(e: Expr) -> List(Diagnostic) {
+  case e {
+    ast.Block(_, stmts) -> tail_guards(stmts)
+    ast.If(_, _, then, else_) ->
+      list.append(tail_guards(then), tail_guards(option.unwrap(else_, [])))
+    ast.Case(_, _, clauses) ->
+      list.flat_map(clauses, fn(c) { tail_expr_guards(c.body) })
+    ast.Cond(_, clauses) ->
+      list.flat_map(clauses, fn(c) { tail_expr_guards(c.body) })
+    _ -> []
+  }
+}
+
 /// The full lowering pipeline for a function or anonymous function body.
 pub def body(stmts: List(Statement)) -> List(Statement) {
   stmts
@@ -612,22 +665,14 @@ def desugar_expr(e: Expr) -> Expr {
       )
     ast.Fn(s, params, ret, stmts) -> anonymous_fn(s, params, ret, stmts)
     ast.FnClauses(s, clauses) -> {
-      // Create a unique, non-discard variable name
+      // `fn { p -> a  q -> b }` is `fn(x) { case x { p -> a  q -> b } }`:
+      // the clauses are the body of an ordinary anonymous function, so `?`,
+      // `return` and guards in them leave that function.
       arg_name = "bea_param_" <> int.to_string(s.start)
-      arg_var = ast.Var(s, arg_name)
       param = ast.FnParam(s, ast.PVar(s, arg_name), None)
-
-      // Desugar the inner case clauses recursively so ? and return work
-      d_clauses = list.map(clauses, fn(c) {
-        ast.CaseClause(
-          c |
-          guard: option.map(c.guard, desugar_expr),
-          body: desugar_expr(c.body),
-        )
-      })
-
-      body = [ast.Expression(ast.Case(s, [arg_var], d_clauses))]
-      ast.Fn(s, [param], None, body)
+      anonymous_fn(s, [param], None, [
+        ast.Expression(ast.Case(s, [ast.Var(s, arg_name)], clauses)),
+      ])
     }
     ast.Block(s, stmts) -> ast.Block(s, desugar_stmts(stmts))
     ast.If(s, c, t, el) ->
@@ -736,7 +781,7 @@ def anonymous_fn(
 def contains_try(e: Expr) -> Bool {
   case e {
     ast.Try(| _) -> True
-    ast.Fn(| _) -> False
+    ast.Fn(| _) | ast.FnClauses(| _) -> False
     _ -> list.any(children(e), contains_try)
   }
 }
@@ -1312,9 +1357,10 @@ def is_simple(e: Expr) -> Bool {
 }
 
 type Branch {
-  /// Statements of the branch, and whether the branch introduces bindings
-  /// that would wrongly be visible to the code after it if inlined.
-  Branch(stmts: List(Statement), binds: Bool)
+  /// Statements of the branch, whether the branch introduces bindings that
+  /// would be visible to the code after it if that code were inlined, and
+  /// the names it binds.
+  Branch(stmts: List(Statement), binds: Bool, bound: List(String))
 }
 
 /// Lowers a statement containing `return`s that is followed by `rest`.
@@ -1329,10 +1375,23 @@ def branch(stmt: Statement, rest: List(Statement)) -> List(Statement) {
     Error(_) -> [stmt | returns(rest)]
     Ok(branches) -> {
       falling = list.filter(branches, fn(b) { not always_returns(b.stmts) })
+      // The code after the statement goes into the branch that reaches it.
+      // With several such branches it would be repeated, so it becomes a
+      // function they call. With one, it is only kept apart when it
+      // mentions a name the branch binds (`u = 1` before, `Some(u) -> u` in
+      // the branch, `u` after): inlined, it would see the branch's `u`.
+      // Inlining matters beyond size: Gleam infers a function's body before
+      // its calls, so in the function made of the rest the value has no
+      // type yet, and `user.name` on it is "Unknown type for record
+      // access".
       needs_closure = case rest, falling {
         [], _ -> False
         _, [] -> False
-        _, [single] -> single.binds
+        _, [single] ->
+          single.binds and {
+            used = mentioned(rest)
+            list.any(single.bound, list.contains(used, _))
+          }
         _, _ -> True
       }
       k = "bea_continue_" <> int.to_string(ast.statement_span(stmt).start)
@@ -1434,9 +1493,14 @@ def branches_of(e: Expr, has_binding: Bool) -> Result(List(Branch), Nil) {
         True -> [ast.Expression(ast.Constructor(e.span, None, "Nil"))]
         False -> []
       }
+      otherwise = option.unwrap(el, [])
       Ok([
-        Branch(then, binds_any(then)),
-        Branch(option.unwrap(el, missing), binds_any(option.unwrap(el, []))),
+        Branch(then, binds_any(then), bound_names(then)),
+        Branch(
+          option.unwrap(el, missing),
+          binds_any(otherwise),
+          bound_names(otherwise),
+        ),
       ])
     }
     ast.Case(_, _, clauses) ->
@@ -1446,10 +1510,18 @@ def branches_of(e: Expr, has_binding: Bool) -> Result(List(Branch), Nil) {
           pattern_binds = list.any(c.alternatives, fn(alt) {
             list.any(alt, pattern_binds)
           })
-          Branch(stmts, pattern_binds or binds_any(stmts))
+          Branch(
+            stmts,
+            pattern_binds or binds_any(stmts),
+            list.append(
+              list.flat_map(c.alternatives, list.flat_map(_, pattern_names)),
+              bound_names(stmts),
+            ),
+          )
         }),
       )
-    ast.Block(_, stmts) -> Ok([Branch(stmts, binds_any(stmts))])
+    ast.Block(_, stmts) ->
+      Ok([Branch(stmts, binds_any(stmts), bound_names(stmts))])
     _ -> Error(Nil)
   }
 }
@@ -1486,6 +1558,71 @@ def binds_any(stmts: List(Statement)) -> Bool {
       _ -> False
     }
   })
+}
+
+/// The names the statements of a block bind in it.
+def bound_names(stmts: List(Statement)) -> List(String) {
+  list.flat_map(stmts, fn(s) {
+    case s {
+      ast.Assign(pattern: | _) -> pattern_names(pattern)
+      ast.Use(patterns: | _) ->
+        list.flat_map(patterns, fn(p) { pattern_names(p.pattern) })
+      _ -> []
+    }
+  })
+}
+
+/// The names a pattern binds.
+def pattern_names(p: Pattern) -> List(String) {
+  case p {
+    ast.PVar(_, name) -> [name]
+    ast.PAssign(_, inner, name) -> [name | pattern_names(inner)]
+    ast.PInt(| _) | ast.PFloat(| _) | ast.PString(| _) | ast.PDiscard(| _) -> []
+    ast.PTuple(_, ps) -> list.flat_map(ps, pattern_names)
+    ast.PList(_, ps, t) ->
+      list.flat_map(list.append(ps, opt_list(t)), pattern_names)
+    ast.PConstructor(args: | _) ->
+      list.flat_map(args, fn(a) {
+        case a.value, a.label {
+          Some(p), _ -> pattern_names(p)
+          None, Some(label) -> [label]
+          None, None -> []
+        }
+      })
+    ast.PConcat(_, _, name, rest) ->
+      list.append(opt_list(name), pattern_names(rest))
+    ast.PBitArray(_, segs) ->
+      list.flat_map(segs, fn(s) { pattern_names(s.value) })
+  }
+}
+
+/// Every name statements mention as a variable, anonymous functions
+/// included. More than their free variables (a name they bind themselves
+/// counts too), which only errs on the side of caution.
+def mentioned(stmts: List(Statement)) -> List(String) {
+  list.flat_map(stmts, statement_exprs) |> list.flat_map(expr_mentioned)
+}
+
+def expr_mentioned(e: Expr) -> List(String) {
+  shorthands = fn(args: List(ast.Arg)) {
+    // `Point(x:, y:)` reads the variables `x` and `y`.
+    list.filter_map(args, fn(a) {
+      case a.label, a.value {
+        Some(label), None -> Ok(label)
+        _, _ -> Error(Nil)
+      }
+    })
+  }
+  own = case e {
+    ast.Var(_, name) -> [name]
+    ast.Fn(_, _, _, body) -> mentioned(body)
+    ast.FnClauses(_, clauses) ->
+      list.flat_map(clauses, fn(c) { [c.body | opt_list(c.guard)] })
+      |> list.flat_map(expr_mentioned)
+    ast.Call(_, _, args) | ast.RecordUpdate(_, _, _, args) -> shorthands(args)
+    _ -> []
+  }
+  list.append(own, list.flat_map(children(e), expr_mentioned))
 }
 
 pub def pattern_binds(p: Pattern) -> Bool {

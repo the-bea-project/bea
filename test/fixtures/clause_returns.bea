@@ -1,0 +1,119 @@
+import gleam/int
+import gleam/io
+import gleam/list
+import gleam/string
+
+// `return` right after the `->` of a clause, and `?`, `return` and guards in
+// the clauses of `fn { ... }`.
+
+def kind(n: Int) -> Result(String, String) {
+  label = case n {
+    0 -> "zero"
+    1 -> return Ok("one, early")
+    _ if n < 0 -> return Error("negative")
+    _ -> "many"
+  }
+  size = cond {
+    n > 100 -> return Error("too big")
+    n > 10 -> "large"
+    _ -> "small"
+  }
+  Ok(label <> "/" <> size)
+}
+
+def first_big(xs: List(Int)) -> Int {
+  list.fold(xs, 0, fn(acc, x) {
+    case x {
+      _ if acc > 0 -> return acc
+      _ if x > 10 -> x
+      _ -> acc
+    }
+  })
+}
+
+def quiet(n: Int) -> Nil {
+  case n {
+    0 -> return Nil
+    _ -> io.println("not zero")
+  }
+}
+
+def parse_all(xs: List(String)) -> Result(List(Int), Nil) {
+  list.try_map(
+    xs,
+    fn {
+      "" -> return Ok(0)
+      "x" <> rest -> {
+        n = int.parse(rest)?
+        Ok(n * 10)
+      }
+      s -> {
+        n = int.parse(s)? else _ -> Error(Nil)
+        n >= 0 else Error(Nil)
+        Ok(n)
+      }
+    },
+  )
+}
+
+pub type User {
+  name: String,
+}
+
+def lookup(id: Int) -> Result(User, Nil) {
+  case id {
+    1 -> Ok(User("bea"))
+    _ -> Error(Nil)
+  }
+}
+
+// The value of a `case` with an early return is used right away: its type
+// is known where it is used (`user.name`).
+def greeting(id: Int) -> Result(String, String) {
+  user = case lookup(id) {
+    Ok(u) -> u
+    Error(_) -> return Error("nobody")
+  }
+  Ok("hello, " <> user.name)
+}
+
+// The branch binds `u`, and what follows means the `u` before it.
+def shadowed(id: Int) -> Result(String, String) {
+  u = "outer"
+  user: User = case lookup(id) {
+    Ok(u) -> u
+    Error(_) -> return Error("nobody")
+  }
+  Ok(u <> "/" <> user.name)
+}
+
+// So do names bound by the statements of a branch.
+def scoped(id: Int) -> Result(String, String) {
+  label = "outer"
+  name = if id == 1 {
+    label = "inner"
+    label
+  } else {
+    return Error("nobody")
+  }
+  Ok(label <> "/" <> name)
+}
+
+pub def main() {
+  [0, 1, -1, 50, 500]
+  |> list.map(kind)
+  |> list.each(fn(r) { io.println(string.inspect(r)) })
+  io.println(int.to_string(first_big([1, 20, 30])))
+  quiet(0)
+  quiet(1)
+  io.println(string.inspect(parse_all(["1", "", "x2"])))
+  io.println(string.inspect(parse_all(["1", "-3"])))
+  io.println(string.inspect(parse_all(["1", "xy"])))
+  [greeting(1), greeting(2), shadowed(1), shadowed(2), scoped(1), scoped(2)]
+  |> list.each(fn(r) { io.println(string.inspect(r)) })
+  describe = fn {
+    0 -> return "zero"
+    n -> int.to_string(n)
+  }
+  io.println(describe(0) <> " " <> describe(7))
+}

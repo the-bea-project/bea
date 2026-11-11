@@ -424,6 +424,9 @@ def expr_containers(src: BitArray, e: Expr) -> List(Container) {
           sub([c.body | option.values([c.guard])])
         })
       ]
+    // `_ -> return x`: a clause body without braces (see `parser.clause_body`).
+    ast.Block(s, [ast.Return(rs, value)]) if s == rs ->
+      expr_containers(src, value)
     ast.Block(s, stmts) -> block_container(src, s, stmts)
     ast.If(s, c, t, el) ->
       [
@@ -1571,6 +1574,9 @@ def case_clause(c: ast.CaseClause, ctx: Ctx) -> Doc {
 
 def arm_body(body: Expr, ctx: Ctx) -> Doc {
   case body {
+    // A `return` written without braces stays that way.
+    ast.Block(s, [ast.Return(rs, e)]) if s == rs ->
+      doc.group(doc.nest(doc.concat([doc.line, t("return "), expr(e, ctx)]), 2))
     ast.Block(| _) | ast.Fn(| _) | ast.Case(| _) | ast.If(| _) | ast.Cond(| _) ->
       doc.concat([t(" "), expr(body, ctx)])
     _ -> doc.group(doc.nest(doc.concat([doc.line, expr(body, ctx)]), 2))
