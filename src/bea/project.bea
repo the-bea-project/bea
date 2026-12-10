@@ -730,7 +730,8 @@ def sync_in(
     _ = simplifile.delete(f)
     Nil
   })
-
+  
+  sync_priv(project)
   written_tests = sync_tests(project)
 
   (
@@ -849,3 +850,52 @@ pub def modules_by_name(sync: Sync) -> Dict(String, Module) {
 pub def option_module(sync: Sync, gleam_path: String) -> Option(Module) {
   dict.get(sync.modules, gleam_path) |> option.from_result
 }
+
+def sync_priv(p: Project) -> Nil {
+  case p.script {
+    True -> Nil
+    False -> {
+      src = p.root <> "/priv"
+      dst = p.build_dir <> "/priv"
+      case simplifile.is_directory(src) {
+        Ok(True) -> link_or_copy_priv(src, dst)
+        _ -> remove_priv(p, dst)
+      }
+    }
+  }
+}
+
+def link_or_copy_priv(src: String, dst: String) -> Nil {
+  case read_link(dst) == Ok("../priv") {
+    True -> Nil
+    False -> {
+      // Clear any stale file, directory, or wrong symlink first.
+      _ = simplifile.delete(dst)
+      case simplifile.create_symlink(to: "../priv", from: dst) {
+        Ok(_) -> Nil
+        // Fallback when symlinks aren't available (e.g. Windows without dev mode).
+        Error(_) -> {
+          _ = simplifile.copy_directory(src, dst)
+          Nil
+        }
+      }
+    }
+  }
+}
+
+def remove_priv(p: Project, dst: String) -> Nil {
+  case simplifile.link_info(dst) {
+    Ok(_) -> {
+      _ = simplifile.delete(dst)
+      // Also clear any previously built copy so deleted priv/ doesn't linger.
+      _ = simplifile.delete(
+        p.build_dir <> "/build/dev/erlang/" <> p.name <> "/priv",
+      )
+      Nil
+    }
+    Error(_) -> Nil
+  }
+}
+
+@external(erlang, "bea_ffi", "read_link")
+def read_link(path: String) -> Result(String, Nil)
